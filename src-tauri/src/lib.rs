@@ -11,7 +11,7 @@ struct Stats { assets: i64, sources: i64 }
 #[tauri::command]
 fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
-    app.dialog().file().blocking_pick_folder().map(|p| p.to_string())
+    app.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string())
 }
 #[tauri::command]
 fn list_sources(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Vec<catalogue::Source>, String> {
