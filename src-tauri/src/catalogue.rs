@@ -77,9 +77,34 @@ impl Db {
         let root_path = PathBuf::from(&root);
         if !root_path.is_dir() { anyhow::bail!("Source is not currently available: {}", root); }
 
+        // Keep only the current run's errors. A partial scan must never mark unseen
+        // files as missing because an unreadable directory may contain them.
+        {
+            let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+            conn.execute("DELETE FROM scan_errors WHERE source_id=?1", [source_id])?;
+        }
+
         let mut result = ScanResult { discovered: 0, indexed: 0, skipped: 0, errors: 0 };
-        for path in crate::scanner::discover_media(&root_path) {
+        let mut seen = Vec::<String>::new();
+        for entry in crate::scanner::discover_media(&root_path) {
+            let path = match entry {
+                Ok(path) => path,
+                Err(err) => {
+                    result.errors += 1;
+                    let path = err.path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    if let Ok(conn) = self.conn.lock() {
+                        let _ = conn.execute(
+                            "INSERT INTO scan_errors(source_id,path,message,created_at) VALUES(?1,?2,?3,datetime('now'))",
+                            params![source_id, path, err.to_string()]
+                        );
+                    }
+                    continue;
+                }
+            };
             result.discovered += 1;
+            if let Ok(relative) = path.strip_prefix(&root_path) {
+                seen.push(relative.to_string_lossy().to_string());
+            }
             match self.index_one(source_id, &root_path, &path) {
                 Ok(true) => result.indexed += 1,
                 Ok(false) => result.skipped += 1,
@@ -94,7 +119,21 @@ impl Db {
                 }
             }
         }
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        if result.errors == 0 {
+            // Reconcile only after a complete scan. Retain missing catalogue rows
+            // so albums, favourites and history are not destroyed.
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE assets SET availability='missing' WHERE source_id=?1", [source_id])?;
+            {
+                let mut stmt = tx.prepare("UPDATE assets SET availability='available' WHERE source_id=?1 AND relative_path=?2")?;
+                for relative in &seen {
+                    stmt.execute(params![source_id, relative])?;
+                }
+            }
+            tx.commit()?;
+        }
         conn.execute("UPDATE sources SET last_scan_at=datetime('now'),status='online' WHERE id=?1", [source_id])?;
         Ok(result)
     }
@@ -104,7 +143,7 @@ impl Db {
         let meta = fs::metadata(path)?;
         let size = meta.len() as i64;
         let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs().to_string());
+            .map(|d| d.as_nanos().to_string());
         let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let is_video = crate::scanner::VIDEO_EXTENSIONS.contains(&ext.as_str());
@@ -200,5 +239,67 @@ impl Db {
             width:r.get(3)?, height:r.get(4)?, thumbnail_path:r.get(5)?, media_type:r.get(6)?
         }))?;
         Ok(rows.collect::<Result<Vec<_>,_>>()?)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+    use tempfile::tempdir;
+
+    #[test]
+    fn indexes_nested_media_builds_thumbnail_skips_unchanged_and_reconciles_missing() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("photos");
+        let nested = root.join("2025").join("holiday");
+        fs::create_dir_all(&nested).unwrap();
+        let photo = nested.join("sample.png");
+        let video = root.join("sample.mp4");
+        ImageBuffer::from_pixel(2, 3, Rgb([220u8, 30, 40])).save(&photo).unwrap();
+        fs::write(&video, b"video fixture").unwrap();
+        fs::write(root.join("ignore.txt"), b"not media").unwrap();
+
+        let db = Db::open(temp.path().join("catalogue.sqlite"), temp.path().join("cache")).unwrap();
+        let source_id = db.add_source(&root).unwrap();
+
+        let first = db.scan_source(&source_id).unwrap();
+        assert_eq!(first.discovered, 2);
+        assert_eq!(first.indexed, 2);
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.errors, 0);
+
+        let assets = db.list_assets(20).unwrap();
+        assert_eq!(assets.len(), 2);
+        let indexed_photo = assets.iter().find(|a| a.filename == "sample.png").unwrap();
+        assert_eq!(indexed_photo.width, Some(2));
+        assert_eq!(indexed_photo.height, Some(3));
+        let thumbnail = indexed_photo.thumbnail_path.as_ref().unwrap();
+        assert!(Path::new(thumbnail).is_file());
+
+        let second = db.scan_source(&source_id).unwrap();
+        assert_eq!(second.discovered, 2);
+        assert_eq!(second.indexed, 0);
+        assert_eq!(second.skipped, 2);
+        assert_eq!(second.errors, 0);
+
+        ImageBuffer::from_pixel(8, 9, Rgb([10u8, 80, 190])).save(&photo).unwrap();
+        let changed = db.scan_source(&source_id).unwrap();
+        assert_eq!(changed.indexed, 1);
+        assert_eq!(changed.skipped, 1);
+        let changed_photo = db.list_assets(20).unwrap().into_iter().find(|a| a.filename == "sample.png").unwrap();
+        assert_eq!(changed_photo.width, Some(8));
+        assert_eq!(changed_photo.height, Some(9));
+
+        fs::remove_file(&video).unwrap();
+        let reconciled = db.scan_source(&source_id).unwrap();
+        assert_eq!(reconciled.discovered, 1);
+        let conn = db.conn.lock().unwrap();
+        let missing_videos: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE source_id=?1 AND filename='sample.mp4' AND availability='missing'",
+            [&source_id], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(missing_videos, 1);
     }
 }
