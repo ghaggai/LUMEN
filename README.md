@@ -1,0 +1,55 @@
+# Lumen
+
+Lumen is a local-first macOS photo catalogue designed to unify images from Apple Photos and ordinary folders without moving or duplicating original files.
+
+## Product principles
+
+- Catalogue originals in place. Never silently move, rename, edit, or delete them.
+- Keep the catalogue and thumbnail cache local.
+- Work without requiring a cloud account.
+- Make external folder libraries discoverable in one gallery.
+- Keep the Apple Photos integration explicit and permission-based.
+
+## Current implementation status
+
+This repository is the initial application scaffold, not a release-ready photo manager.
+
+Implemented in the starter:
+- Tauri 2 desktop shell with React and TypeScript.
+- SQLite catalogue schema for sources, assets, metadata, thumbnails, albums, favourites, tags, people, face detections, edits, scan jobs, and scan errors.
+- Recursive folder indexing that does not follow symbolic links.
+- Basic file metadata, dimensions where supported, EXIF capture time, and SHA-256 fingerprinting.
+- Thumbnail generation for still-image formats supported by the current Rust image features.
+- A basic gallery and source-folder selection workflow.
+
+Not yet implemented or fully validated:
+- Apple Photos / PhotoKit integration.
+- macOS security-scoped bookmarks and reliable removable-volume handling.
+- Background indexing, progress reporting, and cancellation.
+- HEIC and broad RAW support, video thumbnails and playback.
+- Face recognition, people grouping, places, memories, duplicate review, and editing.
+- Full build and runtime validation on macOS.
+
+## Stack
+
+- Tauri 2
+- React + TypeScript + Vite
+- Rust
+- SQLite
+
+## Development prerequisites
+
+- macOS with the Tauri prerequisites installed
+- Node.js 20+
+- Rust stable toolchain
+
+## Run locally
+
+```bash
+npm install
+npm run tauri dev
+```
+
+## Safety model
+
+Indexing is intended to be read-only. Removing a source from Lumen removes its catalogue relationship, not the files in that source. The current scaffold must be tested on representative libraries and external drives before being trusted with a large photo collection.
