@@ -17,13 +17,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Install frontend dependencies
         run: npm install
       - name: Validate frontend
         run: npm run build
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
       - name: Run Rust indexing tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Validate Rust backend
