@@ -15,5 +15,5 @@
       "assetProtocol": {"enable":true,"scope":["$APPDATA/**","$APPCACHE/**"]}
     }
   },
-  "bundle": {"active":true,"targets":["dmg","app"]}
+  "bundle": {"active":true,"targets":["dmg","app"],"icon":[]}
 }
