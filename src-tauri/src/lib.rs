@@ -1,6 +1,7 @@
 mod catalogue;
 mod scanner;
 
+use std::sync::Arc;
 use serde::Serialize;
 use tauri::Manager;
 
@@ -13,26 +14,30 @@ fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     app.dialog().file().blocking_pick_folder().map(|p| p.to_string())
 }
 #[tauri::command]
-fn list_sources(state: tauri::State<'_, catalogue::Db>) -> Result<Vec<catalogue::Source>, String> {
+fn list_sources(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Vec<catalogue::Source>, String> {
     state.list_sources().map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn get_library_stats(state: tauri::State<'_, catalogue::Db>) -> Result<Stats, String> {
+fn get_library_stats(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Stats, String> {
     let (assets, sources) = state.stats().map_err(|e| e.to_string())?;
     Ok(Stats { assets, sources })
 }
 #[tauri::command]
-fn add_folder_source(path: String, state: tauri::State<'_, catalogue::Db>) -> Result<String, String> {
+fn add_folder_source(path: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<String, String> {
     let p = std::path::PathBuf::from(&path);
     if !p.is_dir() { return Err("Selected location is not an accessible directory".into()); }
     state.add_source(&p).map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn scan_source(source_id: String, state: tauri::State<'_, catalogue::Db>) -> Result<catalogue::ScanResult, String> {
-    state.scan_source(&source_id).map_err(|e| e.to_string())
+async fn scan_source(source_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<catalogue::ScanResult, String> {
+    let db = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || db.scan_source(&source_id))
+        .await
+        .map_err(|e| format!("Indexing task failed: {e}"))?
+        .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn list_assets(limit: Option<i64>, state: tauri::State<'_, catalogue::Db>) -> Result<Vec<catalogue::Asset>, String> {
+fn list_assets(limit: Option<i64>, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Vec<catalogue::Asset>, String> {
     state.list_assets(limit.unwrap_or(500)).map_err(|e| e.to_string())
 }
 
@@ -44,7 +49,7 @@ pub fn run() {
             let cache = app.path().app_cache_dir()?.join("thumbnails");
             std::fs::create_dir_all(&dir)?;
             let db = catalogue::Db::open(dir.join("lumen.sqlite"), cache)?;
-            app.manage(db);
+            app.manage(Arc::new(db));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
