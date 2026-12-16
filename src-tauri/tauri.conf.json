@@ -1,0 +1,19 @@
+{
+  "productName": "Lumen",
+  "version": "0.1.0",
+  "identifier": "com.lumen.photos",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{"title":"Lumen","width":1440,"height":920,"minWidth":900,"minHeight":640}],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost blob: data:; style-src 'self' 'unsafe-inline';",
+      "assetProtocol": {"enable":true,"scope":["$APPDATA/**","$APPCACHE/**"]}
+    }
+  },
+  "bundle": {"active":true,"targets":["dmg","app"]}
+}
