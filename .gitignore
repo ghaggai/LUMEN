@@ -5,3 +5,4 @@ dist
 .DS_Store
 *.sqlite-shm
 *.sqlite-wal
+*.tsbuildinfo

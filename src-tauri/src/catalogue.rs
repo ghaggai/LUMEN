@@ -1,4 +1,5 @@
-use rusqlite::{params, Connection};
+use image::ImageDecoder;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub struct Db { conn: Mutex<Connection>, cache_dir: PathBuf }
+pub struct Db { conn: Mutex<Connection>, scan_lock: Mutex<()>, cache_dir: PathBuf }
 
 #[derive(Serialize)]
 pub struct Source {
@@ -34,7 +35,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
-        Ok(Self { conn: Mutex::new(conn), cache_dir })
+        Ok(Self { conn: Mutex::new(conn), scan_lock: Mutex::new(()), cache_dir })
     }
 
     pub fn add_source(&self, path: &Path) -> anyhow::Result<String> {
@@ -59,7 +60,14 @@ impl Db {
         let rows = stmt.query_map([], |r| Ok(Source {
             id:r.get(0)?, name:r.get(1)?, source_type:r.get(2)?, root_path:r.get(3)?, status:r.get(4)?
         }))?;
-        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        let mut sources = rows.collect::<Result<Vec<_>,_>>()?;
+        drop(stmt);
+        drop(conn);
+        // Availability is a property of the filesystem right now (drives get unplugged).
+        for source in &mut sources {
+            source.status = if Path::new(&source.root_path).is_dir() { "online" } else { "offline" }.into();
+        }
+        Ok(sources)
     }
 
     pub fn stats(&self) -> anyhow::Result<(i64,i64)> {
@@ -70,6 +78,8 @@ impl Db {
     }
 
     pub fn scan_source(&self, source_id: &str) -> anyhow::Result<ScanResult> {
+        // Overlapping scans can reconcile against each other's stale file lists.
+        let _scan = self.scan_lock.lock().map_err(|_| anyhow::anyhow!("Scan lock poisoned"))?;
         let root: String = {
             let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
             conn.query_row("SELECT root_path FROM sources WHERE id=?1", [source_id], |r| r.get(0))?
@@ -152,11 +162,15 @@ impl Db {
         // Avoid re-reading unchanged files on subsequent scans.
         {
             let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-            let unchanged: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM assets WHERE source_id=?1 AND relative_path=?2 AND file_size=?3 AND modified_at=?4)",
+            let cached: Option<Option<String>> = conn.query_row(
+                "SELECT t.thumbnail_path FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id
+                 WHERE a.source_id=?1 AND a.relative_path=?2 AND a.file_size=?3 AND a.modified_at=?4",
                 params![source_id, rel, size, modified], |r| r.get(0)
-            )?;
-            if unchanged { return Ok(false); }
+            ).optional()?;
+            // The thumbnail lives in the OS cache directory, which can be purged.
+            if let Some(thumb) = cached {
+                if thumb.map_or(true, |p| Path::new(&p).is_file()) { return Ok(false); }
+            }
         }
 
         let mut width: Option<u32> = None;
@@ -180,7 +194,7 @@ impl Db {
 
         let mut file = File::open(path)?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 1024 * 1024];
         loop {
             let n = file.read(&mut buffer)?;
             if n == 0 { break; }
@@ -220,9 +234,15 @@ impl Db {
     fn make_thumbnail(&self, path: &Path, sha: &str) -> anyhow::Result<PathBuf> {
         let output = self.cache_dir.join(format!("{}.jpg", sha));
         if output.exists() { return Ok(output); }
-        let image = image::ImageReader::open(path)?.with_guessed_format()?.decode()?;
+        let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut image = image::DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
         let thumb = image.thumbnail(480, 480);
-        thumb.save_with_format(&output, image::ImageFormat::Jpeg)?;
+        // Write then rename, so an interrupted write is never mistaken for a finished thumbnail.
+        let partial = output.with_extension("jpg.partial");
+        thumb.save_with_format(&partial, image::ImageFormat::Jpeg)?;
+        fs::rename(&partial, &output)?;
         Ok(output)
     }
 
@@ -232,7 +252,7 @@ impl Db {
             "SELECT a.id,a.filename,a.captured_at,a.width,a.height,t.thumbnail_path,a.media_type
              FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id
              WHERE a.availability='available'
-             ORDER BY COALESCE(a.captured_at,a.modified_at) DESC LIMIT ?1"
+             ORDER BY COALESCE(a.captured_at, datetime(CAST(a.modified_at AS INTEGER)/1000000000,'unixepoch')) DESC LIMIT ?1"
         )?;
         let rows = stmt.query_map([limit.clamp(1, 2000)], |r| Ok(Asset {
             id:r.get(0)?, filename:r.get(1)?, captured_at:r.get(2)?,
@@ -301,5 +321,92 @@ mod tests {
             [&source_id], |r| r.get(0)
         ).unwrap();
         assert_eq!(missing_videos, 1);
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, Db, String) {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("photos");
+        fs::create_dir_all(&root).unwrap();
+        let db = Db::open(temp.path().join("catalogue.sqlite"), temp.path().join("cache")).unwrap();
+        let id = db.add_source(&root).unwrap();
+        (temp, root, db, id)
+    }
+
+    /// JPEG with a minimal EXIF block containing only an Orientation tag.
+    fn write_jpeg_with_orientation(path: &Path, w: u32, h: u32, orientation: u8) {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(ImageBuffer::from_pixel(w, h, Rgb([90u8, 90, 90])))
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe1];
+        out.extend(((exif.len() + 2) as u16).to_be_bytes());
+        out.extend(exif);
+        out.extend(&jpeg[2..]);
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn transparent_png_gets_a_thumbnail() {
+        let (_t, root, db, id) = fixture();
+        ImageBuffer::from_pixel(20, 20, image::Rgba([1u8, 2, 3, 100])).save(root.join("a.png")).unwrap();
+        db.scan_source(&id).unwrap();
+        assert!(db.list_assets(10).unwrap()[0].thumbnail_path.is_some());
+    }
+
+    #[test]
+    fn thumbnail_respects_exif_orientation() {
+        let (_t, root, db, id) = fixture();
+        write_jpeg_with_orientation(&root.join("portrait.jpg"), 120, 60, 6);
+        db.scan_source(&id).unwrap();
+        let thumb = db.list_assets(10).unwrap()[0].thumbnail_path.clone().unwrap();
+        let (w, h) = image::image_dimensions(thumb).unwrap();
+        assert!(h > w, "expected portrait, got {w}x{h}");
+    }
+
+    #[test]
+    fn purged_thumbnail_is_regenerated_on_rescan() {
+        let (_t, root, db, id) = fixture();
+        ImageBuffer::from_pixel(20, 20, Rgb([1u8, 2, 3])).save(root.join("a.png")).unwrap();
+        db.scan_source(&id).unwrap();
+        let thumb = db.list_assets(10).unwrap()[0].thumbnail_path.clone().unwrap();
+        fs::remove_file(&thumb).unwrap();
+        db.scan_source(&id).unwrap();
+        assert!(Path::new(&thumb).is_file());
+    }
+
+    #[test]
+    fn newest_first_across_exif_and_file_dates() {
+        let (_t, root, db, id) = fixture();
+        for n in ["old-exif.jpg", "new-no-exif.jpg"] { fs::write(root.join(n), n).unwrap(); }
+        db.scan_source(&id).unwrap();
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute("UPDATE assets SET captured_at='2009-06-01 10:00:00' WHERE filename='old-exif.jpg'", []).unwrap();
+            // 2026-12-01, in the nanosecond format the indexer stores
+            c.execute("UPDATE assets SET captured_at=NULL, modified_at='1796083200000000000' WHERE filename='new-no-exif.jpg'", []).unwrap();
+        }
+        let names: Vec<_> = db.list_assets(10).unwrap().into_iter().map(|a| a.filename).collect();
+        assert_eq!(names, ["new-no-exif.jpg", "old-exif.jpg"]);
+    }
+
+    #[test]
+    fn skips_appledouble_files_and_photos_library_internals() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("IMG_1.jpg"), b"real").unwrap();
+        fs::write(root.join("._IMG_1.jpg"), b"resource fork").unwrap();
+        fs::create_dir_all(root.join(".Trashes")).unwrap();
+        fs::write(root.join(".Trashes/deleted.jpg"), b"trash").unwrap();
+        fs::create_dir_all(root.join("Photos Library.photoslibrary/derivatives")).unwrap();
+        fs::write(root.join("Photos Library.photoslibrary/derivatives/x.jpeg"), b"derivative").unwrap();
+        assert_eq!(db.scan_source(&id).unwrap().discovered, 1);
+    }
+
+    #[test]
+    fn disconnected_source_is_reported_offline() {
+        let (_t, root, db, _id) = fixture();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(db.list_sources().unwrap()[0].status, "offline");
     }
 }

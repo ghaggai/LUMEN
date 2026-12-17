@@ -9,7 +9,7 @@ use tauri::Manager;
 struct Stats { assets: i64, sources: i64 }
 
 #[tauri::command]
-fn choose_folder(app: tauri::AppHandle) -> Option<String> {
+async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
     app.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string())
 }
