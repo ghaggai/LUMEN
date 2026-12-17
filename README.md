@@ -20,13 +20,15 @@ Implemented in the starter:
 - Recursive folder indexing that does not follow symbolic links.
 - Basic file metadata, dimensions where supported, EXIF capture time, and SHA-256 fingerprinting.
 - Thumbnail generation for still-image formats supported by the current Rust image features.
-- A basic gallery and source-folder selection workflow.
+- Gallery with grid and list views, infinite scroll and filename search (⌘K).
+- Adding, rescanning and removing source folders.
+- HEIC/HEIF thumbnails on macOS, using the built-in `sips` tool.
 
 Not yet implemented or fully validated:
 - Apple Photos / PhotoKit integration.
 - macOS security-scoped bookmarks and reliable removable-volume handling.
 - Background indexing, progress reporting, and cancellation.
-- HEIC and broad RAW support, video thumbnails and playback.
+- Broad RAW support, video thumbnails and playback.
 - Face recognition, people grouping, places, memories, duplicate review, and editing.
 - Full build and runtime validation on macOS.
 

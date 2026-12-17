@@ -37,8 +37,20 @@ async fn scan_source(source_id: String, state: tauri::State<'_, Arc<catalogue::D
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn list_assets(limit: Option<i64>, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Vec<catalogue::Asset>, String> {
-    state.list_assets(limit.unwrap_or(500)).map_err(|e| e.to_string())
+async fn list_assets(query: String, offset: i64, limit: i64, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<catalogue::AssetPage, String> {
+    let db = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || db.list_assets(&query, offset, limit))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn remove_source(source_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> {
+    let db = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || db.remove_source(&source_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 pub fn run() {
@@ -53,7 +65,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets
+            choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");
