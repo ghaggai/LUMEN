@@ -156,7 +156,7 @@ fn quicklook_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<i
     let work = cache_dir.join(format!("{sha}.ql"));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
-    let run = run_tool(std::process::Command::new("/usr/bin/qlmanage").args(["-t", "-s", "480", "-o"]).arg(&work).arg(path), 25);
+    let run = run_tool(std::process::Command::new("/usr/bin/qlmanage").args(["-t", "-s", "480", "-o"]).arg(&work).arg(path), 15);
     let image = run.and_then(|out| {
         let png = work.join(format!("{}.png", path.file_name().unwrap_or_default().to_string_lossy()));
         if !png.is_file() { anyhow::bail!("QuickLook produced no thumbnail: {}", String::from_utf8_lossy(&out.stderr)); }
@@ -468,7 +468,8 @@ impl Db {
         if output.exists() { return Ok(output); }
         let partial = output.with_extension("jpg.partial");
         let result = (|| -> anyhow::Result<()> {
-            if cfg!(target_os = "macos") && is_apple_video(path) {
+            // QuickLook hangs on corrupt files, so it only sees ones whose header we could read.
+            if cfg!(target_os = "macos") && is_apple_video(path) && duration.is_some() {
                 match quicklook_frame(path, &self.cache_dir, sha) {
                     Ok(image) => {
                         image.thumbnail(480, 480).to_rgb8().save_with_format(&partial, image::ImageFormat::Jpeg)?;
@@ -914,5 +915,27 @@ mod tests {
         assert!(started.elapsed().as_secs() < 5);
         let big = run_tool(std::process::Command::new("sh").args(["-c", "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"]), 10).unwrap();
         assert_eq!((big.stdout.len(), big.stderr.len()), (300000, 300000), "large output must not deadlock");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quicklook_itself_renders_a_video_frame_without_ffmpeg() {
+        let temp = tempdir().unwrap();
+        let clip = temp.path().join("clip.mp4");
+        fs::write(&clip, CLIP).unwrap();
+        let image = quicklook_frame(&clip, temp.path(), "abc").expect("QuickLook should render the frame");
+        assert!(image.width() > 0 && image.width() > image.height(), "{}x{}", image.width(), image.height());
+        let (min, max) = image.to_luma8().pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
+        assert!(max - min > 60, "looks like a blank or icon image, not the test pattern ({min}..{max})");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn corrupt_video_does_not_stall_the_scan_on_macos() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("truncated.mp4"), b"not really a video").unwrap();
+        let started = std::time::Instant::now();
+        db.scan_source(&id).unwrap();
+        assert!(started.elapsed().as_secs() < 10, "took {:?}", started.elapsed());
     }
 }
