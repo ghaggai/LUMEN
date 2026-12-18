@@ -23,6 +23,7 @@ Implemented in the starter:
 - Gallery with grid and list views, infinite scroll and filename search (⌘K).
 - Adding, rescanning and removing source folders.
 - HEIC/HEIF thumbnails on macOS, using the built-in `sips` tool.
+- Video thumbnails, durations and in-app playback. MP4/MOV/M4V play in Lumen; other formats (MKV, AVI) open in your default player. Thumbnails use macOS QuickLook, or `ffmpeg` if installed (needed on other platforms and for MKV/AVI).
 
 Not yet implemented or fully validated:
 - Apple Photos / PhotoKit integration.

@@ -47,5 +47,14 @@ jobs:
         run: npm ci
       - name: Validate frontend
         run: npm run build
-      - name: Run Rust tests (includes HEIC thumbnails)
+      - name: Run Rust tests (includes HEIC and video thumbnails)
         run: cargo test --manifest-path src-tauri/Cargo.toml
+        env:
+          LUMEN_KEEP_THUMBS: ${{ runner.temp }}
+      - name: Keep the generated video thumbnail for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-thumb
+          path: ${{ runner.temp }}/video-thumb.jpg
+          if-no-files-found: warn
