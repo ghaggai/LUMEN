@@ -52,6 +52,29 @@ fn is_apple_video(path: &Path) -> bool {
     path.extension().map(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v" | "3gp")).unwrap_or(false)
 }
 
+/// Runs a helper tool and gives up on it after `secs`. A wedged helper (QuickLook without a
+/// GUI session, ffmpeg on a damaged file) must not be able to freeze a library scan.
+fn run_tool(cmd: &mut std::process::Command, secs: u64) -> anyhow::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Drain both pipes concurrently so a chatty tool cannot fill one and block.
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || { let mut b = Vec::new(); let _ = stdout.read_to_end(&mut b); b });
+    let err = std::thread::spawn(move || { let mut b = Vec::new(); let _ = stderr.read_to_end(&mut b); b });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(status) = child.try_wait()? { break status; }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("{} did not finish within {secs}s", cmd.get_program().to_string_lossy());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 /// Finds a command-line tool. GUI apps on macOS don't inherit the shell's PATH,
 /// so the usual Homebrew locations are checked too.
 fn find_tool(name: &str) -> Option<PathBuf> {
@@ -99,9 +122,8 @@ fn probe_mp4(path: &Path) -> Option<VideoInfo> {
 }
 
 fn probe_ffprobe(path: &Path) -> Option<VideoInfo> {
-    let out = std::process::Command::new(find_tool("ffprobe")?)
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(path)
-        .stdin(std::process::Stdio::null()).output().ok()?;
+    let out = run_tool(std::process::Command::new(find_tool("ffprobe")?)
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(path), 20).ok()?;
     if !out.status.success() { return None; }
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let mut info = VideoInfo::default();
@@ -134,9 +156,8 @@ fn quicklook_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<i
     let work = cache_dir.join(format!("{sha}.ql"));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
-    let run = std::process::Command::new("/usr/bin/qlmanage").args(["-t", "-s", "480", "-o"]).arg(&work).arg(path)
-        .stdin(std::process::Stdio::null()).output();
-    let image = run.map_err(anyhow::Error::from).and_then(|out| {
+    let run = run_tool(std::process::Command::new("/usr/bin/qlmanage").args(["-t", "-s", "480", "-o"]).arg(&work).arg(path), 25);
+    let image = run.and_then(|out| {
         let png = work.join(format!("{}.png", path.file_name().unwrap_or_default().to_string_lossy()));
         if !png.is_file() { anyhow::bail!("QuickLook produced no thumbnail: {}", String::from_utf8_lossy(&out.stderr)); }
         Ok(image::open(png)?)
@@ -420,9 +441,8 @@ impl Db {
         if output.exists() { return Ok(output); }
         let image = if needs_system_decoder(path) {
             let converted = self.cache_dir.join(format!("{}.sips.jpg", sha));
-            let status = std::process::Command::new("/usr/bin/sips")
-                .args(["-s", "format", "jpeg", "-Z", "960"]).arg(path).arg("--out").arg(&converted)
-                .output();
+            let status = run_tool(std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "jpeg", "-Z", "960"]).arg(path).arg("--out").arg(&converted), 30);
             let decoded = match status {
                 Ok(out) if out.status.success() => decode_oriented(&converted),
                 Ok(out) => Err(anyhow::anyhow!("sips failed: {}", String::from_utf8_lossy(&out.stderr))),
@@ -462,10 +482,10 @@ impl Db {
             // A frame from early on avoids the common black first frame; very short clips use the start.
             let seek = duration.map(|d| (d / 2.0).min(1.0)).unwrap_or(1.0);
             for at in [seek, 0.0] {
-                let out = std::process::Command::new(&ffmpeg)
+                let out = run_tool(std::process::Command::new(&ffmpeg)
                     .args(["-nostdin", "-v", "error", "-y", "-ss", &format!("{at:.2}"), "-i"]).arg(path)
                     .args(["-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-f", "image2", "-c:v", "mjpeg"])
-                    .arg(&partial).output()?;
+                    .arg(&partial), 60)?;
                 if out.status.success() && partial.metadata().map(|m| m.len() > 0).unwrap_or(false) { return Ok(()); }
             }
             anyhow::bail!("ffmpeg could not extract a frame")
@@ -883,5 +903,16 @@ mod tests {
         let db = Db::open(path.clone(), temp.path().join("cache")).unwrap();
         drop(db);
         Db::open(path, temp.path().join("cache")).unwrap(); // and reopening is harmless
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_helper_tool_is_killed_instead_of_freezing_the_scan() {
+        let started = std::time::Instant::now();
+        let err = run_tool(std::process::Command::new("sleep").arg("30"), 1).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(started.elapsed().as_secs() < 5);
+        let big = run_tool(std::process::Command::new("sh").args(["-c", "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"]), 10).unwrap();
+        assert_eq!((big.stdout.len(), big.stderr.len()), (300000, 300000), "large output must not deadlock");
     }
 }
