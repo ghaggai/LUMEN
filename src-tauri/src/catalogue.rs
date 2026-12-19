@@ -26,7 +26,9 @@ pub struct Asset {
     pub id: String, pub filename: String, pub captured_at: Option<String>,
     pub width: Option<u32>, pub height: Option<u32>,
     pub thumbnail_path: Option<String>, pub media_type: String,
-    pub duration_seconds: Option<f64>
+    pub duration_seconds: Option<f64>,
+    /// When the photo was taken (EXIF/video date), else when the file was modified. Drives ordering and month grouping.
+    pub sort_date: Option<String>
 }
 #[derive(Serialize)]
 pub struct AssetFile { pub path: String, pub media_type: String, pub mime_type: String }
@@ -519,16 +521,17 @@ impl Db {
             &format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"), [&needle], |r| r.get(0))?;
         let mut stmt = conn.prepare(&format!(
             "{VISIBLE_ASSETS}
-             SELECT v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds
+             SELECT v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
+                    COALESCE(v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date
              FROM visible v LEFT JOIN thumbnails t ON t.asset_id=v.id
              WHERE {filter}
-             ORDER BY COALESCE(v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) DESC, v.id
+             ORDER BY sort_date DESC, v.id
              LIMIT ?3 OFFSET ?2"
         ))?;
         let rows = stmt.query_map(params![needle, offset.max(0), limit.clamp(1, 1000)], |r| Ok(Asset {
             id:r.get(0)?, filename:r.get(1)?, captured_at:r.get(2)?,
             width:r.get(3)?, height:r.get(4)?, thumbnail_path:r.get(5)?, media_type:r.get(6)?,
-            duration_seconds:r.get(7)?
+            duration_seconds:r.get(7)?, sort_date:r.get(8)?
         }))?;
         Ok(AssetPage { items: rows.collect::<Result<Vec<_>,_>>()?, total })
     }
@@ -937,5 +940,31 @@ mod tests {
         let started = std::time::Instant::now();
         db.scan_source(&id).unwrap();
         assert!(started.elapsed().as_secs() < 10, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn library_runs_newest_to_oldest_across_months_and_pages_keep_that_order() {
+        let (_t, _root, db, id) = fixture();
+        {
+            let c = db.conn.lock().unwrap();
+            // Out of order on purpose, spanning years, with EXIF dates and file-date-only items mixed.
+            let rows = [("a","2024-01-15 09:00:00"), ("b","2024-05-20 18:30:00"), ("c","2023-12-31 23:59:59"),
+                        ("d","2024-03-02 08:00:00"), ("e","2024-06-01 00:00:00"), ("f","2024-02-29 12:00:00"),
+                        ("g","2024-04-10 10:00:00"), ("h","2022-07-04 07:00:00")];
+            for (n, when) in rows {
+                c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,captured_at,indexed_at) VALUES(?1,?2,?1,?1,'photo',?3,'now')", params![n, id, when]).unwrap();
+            }
+            // 2024-05-05 by file date only (nanoseconds since the epoch)
+            c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,modified_at,indexed_at) VALUES('i',?1,'i','i','photo','1714867200000000000','now')", [&id]).unwrap();
+        }
+        let mut order = Vec::new();
+        for offset in 0..9 { // one at a time: the strictest paging test
+            let page = db.list_assets("", offset, 1).unwrap();
+            order.extend(page.items.into_iter().map(|a| (a.id, a.sort_date.unwrap())));
+        }
+        let ids: Vec<&str> = order.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids, ["e", "b", "i", "g", "d", "f", "a", "c", "h"]);
+        assert_eq!(order[2].1, "2024-05-05 00:00:00");
+        assert!(order.windows(2).all(|w| w[0].1 >= w[1].1));
     }
 }
