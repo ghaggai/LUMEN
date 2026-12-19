@@ -27,3 +27,15 @@
 .viewer-info{position:absolute;top:56px;right:0;bottom:0;width:300px;z-index:3;background:#16171a;border-left:1px solid #2a2b30;padding:16px 18px;overflow:auto;color:#e6e7ea}.viewer-info h3{margin:0 0 12px;font-size:14px}.viewer-info dl{margin:0}.viewer-info dt{font-size:11px;color:#a9aab0;margin-top:12px}.viewer-info dd{margin:2px 0 0;font-size:13px;word-break:break-word}.viewer-info dd.path{font-size:11px;color:#a9aab0}
 .secondary-button.has-label{width:auto;padding:0 12px;font-size:12px;white-space:nowrap}
 .viewer-stage.info-open{padding-right:300px}
+.viewer-info .sub{display:block;font-size:11px;color:#a9aab0;margin-top:2px}.link-button{display:block;background:none;border:0;color:#d7bb83;padding:4px 0 0;font-size:12px;cursor:pointer}.link-button:hover{text-decoration:underline}
+
+.scrubber{position:fixed;right:4px;top:150px;bottom:16px;width:46px;display:flex;flex-direction:column;z-index:4}
+.scrub-month{position:relative;flex-basis:0;min-height:3px;background:none;border:0;padding:0;cursor:pointer;border-right:2px solid #3a3b41}.scrub-month:hover{border-right-color:#e8c27a;background:#ffffff10}.scrub-month.current{border-right-color:#e8c27a;border-right-width:3px}
+.scrub-year{position:absolute;right:8px;top:-1px;font-size:10px;color:#a9aab0;pointer-events:none;line-height:1}.scrub-month:hover .scrub-year,.scrub-month.current .scrub-year{color:#f3e7cc}
+.content{padding-right:56px}
+.memories-strip{margin:0 0 22px}.memories-strip h3{display:flex;align-items:center;gap:7px;font-size:14px;font-weight:550;margin:0 0 10px;color:#d7bb83}
+.memory-cards{display:flex;gap:12px;overflow-x:auto;padding-bottom:6px}.memory-card{position:relative;flex:0 0 190px;aspect-ratio:4/5;border:0;border-radius:12px;overflow:hidden;padding:0;cursor:pointer;background:#1b1c1f}.memory-card img,.memory-card .thumb-placeholder{width:100%;height:100%;object-fit:cover}.memory-label{position:absolute;left:0;right:0;bottom:0;padding:34px 12px 11px;background:linear-gradient(#0000,#000c);color:#fff;text-align:left;display:grid;gap:2px}.memory-label b{font-size:14px}.memory-label small{font-size:11px;color:#d0d1d6}.memory-card:hover img{filter:brightness(1.1)}
+.memory-section{margin:20px 0}.memory-section h3{font-size:16px;margin:0 0 10px}.memory-section h3 small{color:#a9aab0;font-weight:400;font-size:12px;margin-left:6px}
+.main{min-width:0}.topbar{position:sticky;top:0;z-index:8;background:#111214}
+.date-header{top:72px}.select-bar{top:80px}
+.scrubber{top:160px}

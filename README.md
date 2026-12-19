@@ -28,6 +28,8 @@ This repository is the initial application scaffold, not a release-ready photo m
 
 Implemented in the starter:
 - Favorites (heart on any photo, `L` in the viewer), albums, multi-select with Shift-click ranges, and a review-only Duplicates view for byte-identical files.
+- Search by name, date ("December 2022", "2024-06") or camera; a date scrubber on the right edge; "On this day" memories.
+- Camera, lens, exposure and GPS details (with a map link). Lumen rescans on launch and watches your folders, so new photos appear on their own.
 - Full-window viewer with previous/next, zoom and pan, a details panel, and "Show in Finder".
 - Tauri 2 desktop shell with React and TypeScript.
 - SQLite catalogue schema for sources, assets, metadata, thumbnails, albums, favourites, tags, people, face detections, edits, scan jobs, and scan errors.
