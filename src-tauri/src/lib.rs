@@ -39,9 +39,9 @@ async fn scan_source(source_id: String, state: tauri::State<'_, Arc<catalogue::D
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn list_assets(query: String, offset: i64, limit: i64, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<catalogue::AssetPage, String> {
+async fn list_assets(query: String, scope: String, offset: i64, limit: i64, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<catalogue::AssetPage, String> {
     let db = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || db.list_assets(&query, offset, limit))
+    tauri::async_runtime::spawn_blocking(move || db.list_assets(&query, &scope, offset, limit))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -72,6 +72,37 @@ async fn remove_source(source_id: String, state: tauri::State<'_, Arc<catalogue:
         .map_err(|e| e.to_string())
 }
 
+
+macro_rules! db_command {
+    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty, $body:expr) => {
+        #[tauri::command]
+        async fn $name($($arg: $ty,)* state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<$ret, String> {
+            let db = Arc::clone(state.inner());
+            tauri::async_runtime::spawn_blocking(move || ($body)(&db, $($arg),*))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        }
+    };
+}
+db_command!(set_favorite(ids: Vec<String>, favorite: bool) -> (), |db: &catalogue::Db, ids: Vec<String>, f: bool| db.set_favorite(&ids, f));
+db_command!(list_albums() -> Vec<catalogue::Album>, |db: &catalogue::Db| db.list_albums());
+db_command!(create_album(name: String) -> catalogue::Album, |db: &catalogue::Db, n: String| db.create_album(&n));
+db_command!(rename_album(album_id: String, name: String) -> (), |db: &catalogue::Db, i: String, n: String| db.rename_album(&i, &n));
+db_command!(delete_album(album_id: String) -> (), |db: &catalogue::Db, i: String| db.delete_album(&i));
+db_command!(add_to_album(album_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, a: String, ids: Vec<String>| db.add_to_album(&a, &ids));
+db_command!(remove_from_album(album_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, a: String, ids: Vec<String>| db.remove_from_album(&a, &ids));
+db_command!(asset_details(asset_id: String) -> catalogue::AssetDetails, |db: &catalogue::Db, i: String| db.asset_details(&i));
+db_command!(list_duplicates() -> Vec<catalogue::DuplicateGroup>, |db: &catalogue::Db| db.list_duplicates());
+
+#[tauri::command]
+fn reveal_asset(asset_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> {
+    let file = state.asset_file(&asset_id).map_err(|e| e.to_string())?;
+    let mut cmd;
+    if cfg!(target_os = "macos") { cmd = std::process::Command::new("open"); cmd.arg("-R").arg(&file.path); }
+    else if cfg!(windows) { cmd = std::process::Command::new("explorer"); cmd.arg(format!("/select,{}", file.path)); }
+    else { cmd = std::process::Command::new("xdg-open"); cmd.arg(std::path::Path::new(&file.path).parent().unwrap_or(std::path::Path::new("/"))); }
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -86,7 +117,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally
+            choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally,
+            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, reveal_asset
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");

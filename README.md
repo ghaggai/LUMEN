@@ -7,7 +7,7 @@
 One command downloads, builds, installs to `~/Applications` and launches Lumen. It installs Node.js (Homebrew) and Rust (rustup) first if you don't have them, and the first build takes several minutes:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ghaggai/LUMEN/fix/followups/scripts/try-lumen.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ghaggai/LUMEN/main/scripts/try-lumen.sh | bash
 ```
 
 Run it again any time to update. The script is `scripts/try-lumen.sh`; read it first if you like. The logo source is in `branding/`.
@@ -27,6 +27,8 @@ Lumen is a local-first macOS photo catalogue designed to unify images from Apple
 This repository is the initial application scaffold, not a release-ready photo manager.
 
 Implemented in the starter:
+- Favorites (heart on any photo, `L` in the viewer), albums, multi-select with Shift-click ranges, and a review-only Duplicates view for byte-identical files.
+- Full-window viewer with previous/next, zoom and pan, a details panel, and "Show in Finder".
 - Tauri 2 desktop shell with React and TypeScript.
 - SQLite catalogue schema for sources, assets, metadata, thumbnails, albums, favourites, tags, people, face detections, edits, scan jobs, and scan errors.
 - Recursive folder indexing that does not follow symbolic links.

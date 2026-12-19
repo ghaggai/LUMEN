@@ -9,3 +9,21 @@
 .date-group{margin-bottom:22px}.date-header{position:sticky;top:0;z-index:5;margin:0 -25px 12px;padding:12px 25px 9px;font-size:17px;font-weight:600;letter-spacing:-.2px;color:#f3e7cc;background:linear-gradient(#111214 72%,#11121400)}
 .sidebar{position:sticky;top:0;height:100vh;align-self:flex-start;overflow-y:auto}
 .segmented{display:inline-flex;border:1px solid #34353a;border-radius:9px;overflow:hidden;margin-right:6px}.segmented button{background:#1b1c1f;color:#a9aab0;border:0;border-right:1px solid #34353a;padding:0 13px;height:34px;font-size:12px;cursor:pointer}.segmented button:last-child{border-right:0}.segmented button.selected{background:#2a2b2f;color:#f3e7cc}
+
+.fav-on{color:#ff6b81!important;border-color:#7a2b38!important}
+.tile-heart{position:absolute;left:8px;top:8px;z-index:2;width:26px;height:26px;border-radius:50%;background:#000a;color:#fff;display:grid;place-items:center;opacity:0;transition:opacity .12s;cursor:pointer}
+.photo-tile:hover .tile-heart{opacity:1}.tile-heart.on{opacity:1;color:#ff6b81}.tile-heart:hover{background:#000d}
+.photo-list .tile-heart{position:static;opacity:.0}.photo-list .photo-tile:hover .tile-heart,.photo-list .tile-heart.on{opacity:1}
+.tile-check{position:absolute;right:8px;bottom:8px;z-index:2;width:22px;height:22px;border-radius:50%;border:2px solid #fff;background:#0007;display:grid;place-items:center;color:#111;font-style:normal}.tile-check.on{background:#e8c27a;border-color:#e8c27a}
+.photo-tile.picked{outline:3px solid #e8c27a;outline-offset:-3px}
+.select-bar{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:8px;background:#1b1c1f;border:1px solid #34353a;border-radius:10px;padding:8px 12px;margin-bottom:12px}.select-bar .spacer,.album-bar .spacer{flex:1}
+.album-bar{display:flex;align-items:center;gap:8px;margin-bottom:14px}
+.albums-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}.albums-head h2{margin:0;font-size:17px;font-weight:550}
+.album-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:16px}.album-card{background:none;border:0;color:inherit;text-align:left;cursor:pointer;display:grid;gap:4px;padding:0}.album-card img,.album-empty-cover{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;background:#1b1c1f;display:grid;place-items:center;color:#777981}.album-card b{font-size:13px;font-weight:550}.album-card small{font-size:11px;color:#a9aab0}.album-card:hover img{filter:brightness(1.12)}
+.picker-list{display:grid;gap:4px;max-height:260px;overflow:auto;margin:12px 0}.picker-item{display:flex;align-items:center;gap:10px;background:#232428;border:0;color:inherit;padding:10px 12px;border-radius:8px;cursor:pointer;text-align:left;font-size:13px}.picker-item span{flex:1}.picker-item small{color:#a9aab0}.picker-item:hover{background:#2d2e33}
+.inline-form{display:flex;gap:8px;margin:10px 0}.inline-form input{flex:1;background:#111214;border:1px solid #34353a;border-radius:8px;color:inherit;padding:9px 11px;font-size:13px}
+.dups .dup-group{margin:18px 0}.dup-group h3{font-size:14px;font-weight:550;margin:0 0 10px}.dup-items{display:flex;flex-wrap:wrap;gap:12px}.dup-item{background:#1b1c1f;border:1px solid #2a2b30;border-radius:10px;color:inherit;width:170px;padding:8px;text-align:left;cursor:pointer;display:grid;gap:3px}.dup-thumb{aspect-ratio:1;overflow:hidden;border-radius:7px;background:#111214}.dup-thumb img{width:100%;height:100%;object-fit:cover}.dup-item b{font-size:12px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dup-item small{font-size:11px;color:#a9aab0}
+.viewer-stage{overflow:hidden}.viewer-stage img{transition:none;will-change:transform;cursor:zoom-in}.viewer-stage.zoomed img{cursor:grab}.viewer-stage.zoomed img:active{cursor:grabbing}
+.viewer-info{position:absolute;top:56px;right:0;bottom:0;width:300px;z-index:3;background:#16171a;border-left:1px solid #2a2b30;padding:16px 18px;overflow:auto;color:#e6e7ea}.viewer-info h3{margin:0 0 12px;font-size:14px}.viewer-info dl{margin:0}.viewer-info dt{font-size:11px;color:#a9aab0;margin-top:12px}.viewer-info dd{margin:2px 0 0;font-size:13px;word-break:break-word}.viewer-info dd.path{font-size:11px;color:#a9aab0}
+.secondary-button.has-label{width:auto;padding:0 12px;font-size:12px;white-space:nowrap}
+.viewer-stage.info-open{padding-right:300px}

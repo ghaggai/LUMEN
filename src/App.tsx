@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri, convertFileSrc } from "@tauri-apps/api/core";
-import { Images, Clock3, Users, MapPin, Sparkles, Heart, FolderHeart, Copy, HardDrive, Settings, Search, Plus, LayoutGrid, List, ChevronDown, ImagePlus, ShieldCheck, RefreshCw, Film, ImageOff, Trash2, Play, X, ExternalLink, ChevronLeft, ChevronRight } from "lucide-react";
+import { Images, Clock3, Users, MapPin, Sparkles, Heart, FolderHeart, Copy, HardDrive, Settings, Search, Plus, LayoutGrid, List, ChevronDown, ImagePlus, ShieldCheck, RefreshCw, Film, ImageOff, Trash2, Play, X, ExternalLink, ChevronLeft, ChevronRight, Info, Check, FolderPlus, FolderOpen, CheckSquare, Pencil, ArrowLeft } from "lucide-react";
 
 type Source = { id: string; name: string; source_type: string; root_path: string; status: string };
 type Stats = { assets: number; sources: number };
-type Asset = { id: string; filename: string; captured_at: string | null; width: number | null; height: number | null; thumbnail_path: string | null; duration_seconds: number | null; sort_date: string | null; date_source: string | null; media_type: string };
+type Asset = { id: string; filename: string; captured_at: string | null; width: number | null; height: number | null; thumbnail_path: string | null; duration_seconds: number | null; sort_date: string | null; date_source: string | null; media_type: string; favorite: boolean };
 type AssetFile = { url: string; media_type: string; mime_type: string };
+type Album = { id: string; name: string; count: number; cover: string | null };
+type Details = { id: string; filename: string; folder: string; source: string; path: string; media_type: string; file_size: number | null; width: number | null; height: number | null; duration_seconds: number | null; date: string | null; date_source: string | null; favorite: boolean; albums: string[] };
+type DupGroup = { sha256: string; items: Asset[] };
+type AlbumDialog = { kind: "create" } | { kind: "rename" | "delete"; album: Album };
+const formatBytes = (n: number | null) => n === null ? "—" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
 type AssetPage = { items: Asset[]; total: number };
 const PAGE_SIZE = 200;
 type ScanResult = { discovered: number; indexed: number; skipped: number; errors: number };
@@ -80,42 +85,105 @@ function formatDuration(seconds: number | null): string {
   const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
 }
-function Viewer({ asset, position, total, onClose, onPrev, onNext }: { asset: Asset; position: number; total: number; onClose: () => void; onPrev: (() => void) | null; onNext: (() => void) | null }) {
+function Viewer({ asset, position, total, onClose, onPrev, onNext, onFavorite, onAddToAlbum, refreshKey }: {
+  asset: Asset; position: number; total: number; onClose: () => void; onPrev: (() => void) | null; onNext: (() => void) | null;
+  onFavorite: () => void; onAddToAlbum: () => void; refreshKey: number }) {
   const [file, setFile] = useState<AssetFile | null>(null);
   const [problem, setProblem] = useState("");
+  const [showInfo, setShowInfo] = useState(false);
+  const [details, setDetails] = useState<Details | null>(null);
+  const [zoom, setZoom] = useState({ s: 1, x: 0, y: 0 });
+  const drag = useRef<{ px: number; py: number; x: number; y: number; moved: boolean } | null>(null);
+  const stage = useRef<HTMLDivElement>(null);
   const isVideo = asset.media_type === "video";
   useEffect(() => {
     let live = true;
-    setFile(null); setProblem("");
+    setFile(null); setProblem(""); setZoom({ s: 1, x: 0, y: 0 });
     invoke<AssetFile>("asset_file", { assetId: asset.id }).then(f => { if (live) setFile(f); }, e => { if (live) setProblem(String(e)); });
     return () => { live = false; };
   }, [asset.id]);
   useEffect(() => {
+    if (!showInfo) return;
+    let live = true;
+    invoke<Details>("asset_details", { assetId: asset.id }).then(d => { if (live) setDetails(d); }, () => { if (live) setDetails(null); });
+    return () => { live = false; };
+  }, [showInfo, asset.id, refreshKey]);
+
+  const zoomAt = useCallback((factor: number, cx?: number, cy?: number) => setZoom(z => {
+    const s = Math.min(12, Math.max(1, z.s * factor));
+    if (s === 1) return { s: 1, x: 0, y: 0 };
+    const box = stage.current?.getBoundingClientRect();
+    // keep the point under the cursor fixed while scaling
+    const ox = box && cx !== undefined ? cx - (box.left + box.width / 2) : 0, oy = box && cy !== undefined ? cy - (box.top + box.height / 2) : 0;
+    return { s, x: ox - (ox - z.x) * (s / z.s), y: oy - (oy - z.y) * (s / z.s) };
+  }), []);
+
+  useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.target as HTMLElement | null)?.tagName === "VIDEO") return; // let the player keep its own arrow keys
+      const k = e.key.toLowerCase();
       if (e.key === "ArrowLeft" && onPrev) { e.preventDefault(); onPrev(); }
       else if (e.key === "ArrowRight" && onNext) { e.preventDefault(); onNext(); }
-      else if (e.key.toLowerCase() === "f") {
+      else if (k === "f") {
         try { if (document.fullscreenElement) void document.exitFullscreen(); else void document.documentElement.requestFullscreen(); } catch { /* not supported here */ }
       }
+      else if (k === "i") setShowInfo(v => !v);
+      else if (k === "l" || k === "h") onFavorite();
+      else if (!isVideo && (k === "+" || k === "=")) zoomAt(1.5);
+      else if (!isVideo && (k === "-" || k === "_")) zoomAt(1 / 1.5);
+      else if (!isVideo && k === "0") setZoom({ s: 1, x: 0, y: 0 });
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onPrev, onNext]);
+  }, [onPrev, onNext, onFavorite, isVideo, zoomAt]);
+
+  useEffect(() => {
+    const node = stage.current;
+    if (!node || isVideo) return;
+    const onWheel = (e: WheelEvent) => { e.preventDefault(); zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX, e.clientY); };
+    node.addEventListener("wheel", onWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onWheel);
+  }, [isVideo, zoomAt]);
   const openExternally = () => invoke("open_asset_externally", { assetId: asset.id }).catch(e => setProblem(String(e)));
+  const reveal = () => invoke("reveal_asset", { assetId: asset.id }).catch(e => setProblem(String(e)));
+  const zoomed = zoom.s > 1;
   return <div className="viewer" role="dialog" aria-modal="true" aria-label={asset.filename} onClick={onClose}>
     <div className="viewer-bar" onClick={e => e.stopPropagation()}>
-      <div className="viewer-title"><b>{asset.filename}</b><small>{asset.sort_date ? asset.sort_date.slice(0, 16).replace("T", " ") : ""} · {position + 1} of {total.toLocaleString()}</small></div>
+      <div className="viewer-title"><b>{asset.filename}</b><small>{asset.sort_date ? asset.sort_date.slice(0, 16).replace("T", " ") : ""} · {position + 1} of {total.toLocaleString()}{zoomed ? ` · ${Math.round(zoom.s * 100)}%` : ""}</small></div>
+      <button className={`secondary-button ${asset.favorite ? "fav-on" : ""}`} onClick={onFavorite} title={asset.favorite ? "Remove from favorites (L)" : "Add to favorites (L)"} aria-pressed={asset.favorite}><Heart size={15} fill={asset.favorite ? "currentColor" : "none"}/></button>
+      <button className="secondary-button" onClick={onAddToAlbum} title="Add to album"><FolderPlus size={15}/></button>
+      <button className={`secondary-button ${showInfo ? "selected" : ""}`} onClick={() => setShowInfo(v => !v)} title="Details (I)" aria-pressed={showInfo}><Info size={15}/></button>
+      <button className="secondary-button" onClick={reveal} title="Show in Finder"><FolderOpen size={15}/></button>
       <button className="secondary-button" onClick={openExternally} title="Open in default app"><ExternalLink size={15}/></button>
       <button className="secondary-button" onClick={onClose} title="Close (Esc)"><X size={15}/></button></div>
-    <div className="viewer-stage">
+    <div className={`viewer-stage ${zoomed ? "zoomed" : ""} ${showInfo ? "info-open" : ""}`} ref={stage}
+      onPointerDown={e => { if (zoomed) { drag.current = { px: e.clientX, py: e.clientY, x: zoom.x, y: zoom.y, moved: false }; (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } }}
+      onPointerMove={e => { const d = drag.current; if (d) { const dx = e.clientX - d.px, dy = e.clientY - d.py; if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true; setZoom(z => ({ ...z, x: d.x + dx, y: d.y + dy })); } }}
+      onPointerUp={() => { setTimeout(() => { drag.current = null; }, 0); }}>
       {problem ? <div className="viewer-problem" onClick={e => e.stopPropagation()}><p>{problem}</p>{file && <button className="primary-button" onClick={openExternally}>Open in default app</button>}</div>
         : !file ? <div className="viewer-problem"><p>Opening…</p></div>
         : isVideo ? <video key={file.url} src={file.url} controls autoPlay playsInline onClick={e => e.stopPropagation()}
             onError={() => setProblem("This video's format can't be played inside Lumen.")}/>
-        : <img key={file.url} src={file.url} alt={asset.filename} onClick={e => e.stopPropagation()}
+        : <img key={file.url} src={file.url} alt={asset.filename} draggable={false}
+            style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }}
+            onClick={e => { e.stopPropagation(); if (drag.current?.moved) return; }}
+            onDoubleClick={e => { e.stopPropagation(); if (zoomed) setZoom({ s: 1, x: 0, y: 0 }); else zoomAt(2.5, e.clientX, e.clientY); }}
             onError={e => { if (asset.thumbnail_path) e.currentTarget.src = convertFileSrc(asset.thumbnail_path); else setProblem("This image can't be displayed."); }}/>}
     </div>
+    {showInfo && <aside className="viewer-info" onClick={e => e.stopPropagation()}>
+      <h3>Details</h3>
+      {details ? <dl>
+        <dt>File</dt><dd>{details.filename}</dd>
+        <dt>Taken</dt><dd>{details.date ? details.date.slice(0, 19).replace("T", " ") : "Unknown"}{details.date_source === "filename" ? " (from filename)" : details.date_source === "modified" ? " (file date)" : ""}</dd>
+        {details.width && details.height ? <><dt>Size</dt><dd>{details.width} × {details.height} px ({((details.width * details.height) / 1e6).toFixed(1)} MP)</dd></> : null}
+        {details.duration_seconds ? <><dt>Length</dt><dd>{formatDuration(details.duration_seconds)}</dd></> : null}
+        <dt>File size</dt><dd>{formatBytes(details.file_size)}</dd>
+        <dt>Source</dt><dd>{details.source}</dd>
+        <dt>Folder</dt><dd>{details.folder || "(top level)"}</dd>
+        <dt>Path</dt><dd className="path">{details.path}</dd>
+        <dt>Albums</dt><dd>{details.albums.length ? details.albums.join(", ") : "None"}</dd>
+      </dl> : <p className="muted small">Loading…</p>}
+    </aside>}
     {onPrev && <button className="viewer-nav prev" title="Previous (←)" aria-label="Previous" onClick={e => { e.stopPropagation(); onPrev(); }}><ChevronLeft size={28}/></button>}
     {onNext && <button className="viewer-nav next" title="Next (→)" aria-label="Next" onClick={e => { e.stopPropagation(); onNext(); }}><ChevronRight size={28}/></button>}
   </div>;
@@ -144,8 +212,24 @@ export default function App() {
   const [grain, setGrain] = useState<Grain>(savedGrain);
   const [removing, setRemoving] = useState<Source | null>(null);
   const [viewingId, setViewingId] = useState<string | null>(null);
-  const viewIndex = viewingId === null ? -1 : assets.findIndex(a => a.id === viewingId);
-  const viewing = viewIndex >= 0 ? assets[viewIndex] : null;
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [albumId, setAlbumId] = useState<string | null>(null);
+  const [albumDialog, setAlbumDialog] = useState<AlbumDialog | null>(null);
+  const [dialogName, setDialogName] = useState("");
+  const [pickerIds, setPickerIds] = useState<string[] | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [dups, setDups] = useState<DupGroup[]>([]);
+  const [infoKey, setInfoKey] = useState(0);
+  const lastPicked = useRef<string | null>(null);
+  const scope = active === "Favorites" ? "favorites" : active === "Albums" && albumId ? `album:${albumId}` : "all";
+  const scopeRef = useRef("all");
+  const inDuplicates = active === "Duplicates";
+  const viewList = useMemo(() => inDuplicates ? dups.flatMap(g => g.items) : assets, [inDuplicates, dups, assets]);
+  const viewTotal = inDuplicates ? viewList.length : total;
+  const viewIndex = viewingId === null ? -1 : viewList.findIndex(a => a.id === viewingId);
+  const viewing = viewIndex >= 0 ? viewList[viewIndex] : null;
+  const currentAlbum = albums.find(a => a.id === albumId) ?? null;
   const searchInput = useRef<HTMLInputElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
   // Bumped on every reset, so responses for an older search or catalogue are dropped.
@@ -160,7 +244,7 @@ export default function App() {
     try {
       const [s, st, page] = await Promise.all([
         invoke<Source[]>("list_sources"), invoke<Stats>("get_library_stats"),
-        invoke<AssetPage>("list_assets", { query: searchRef.current, offset: 0, limit: PAGE_SIZE })
+        invoke<AssetPage>("list_assets", { query: searchRef.current, scope: scopeRef.current, offset: 0, limit: PAGE_SIZE })
       ]);
       if (gen !== generation.current) return;
       setSources(s); setStats(st); setAssets(page.items); setTotal(page.total); setLoaded(true);
@@ -172,19 +256,24 @@ export default function App() {
     loadingMore.current = true;
     const gen = generation.current;
     try {
-      const page = await invoke<AssetPage>("list_assets", { query: searchRef.current, offset: assets.length, limit: PAGE_SIZE });
+      const page = await invoke<AssetPage>("list_assets", { query: searchRef.current, scope: scopeRef.current, offset: assets.length, limit: PAGE_SIZE });
       if (gen !== generation.current) return;
       setAssets(current => [...current, ...page.items]); setTotal(page.total);
     } catch (e) { if (gen === generation.current) setError(String(e)); }
     finally { if (gen === generation.current) loadingMore.current = false; }
   }, [assets.length, total]);
 
-  useEffect(() => { if (viewIndex >= 0 && viewIndex >= assets.length - 5) void loadMore(); }, [viewIndex, assets.length, loadMore]);
+  useEffect(() => { if (!inDuplicates && viewIndex >= 0 && viewIndex >= assets.length - 5) void loadMore(); }, [inDuplicates, viewIndex, assets.length, loadMore]);
   useEffect(() => {
     const timer = setTimeout(() => setSearch(query.trim()), 250);
     return () => clearTimeout(timer);
   }, [query]);
-  useEffect(() => { searchRef.current = search; void reload(); }, [search, reload]);
+  useEffect(() => { searchRef.current = search; scopeRef.current = scope; void reload(); }, [search, scope, reload]);
+  useEffect(() => { setSelected(new Set()); setSelecting(false); lastPicked.current = null; }, [scope, active]);
+  const refreshAlbums = useCallback(async () => { if (native) { try { setAlbums(await invoke<Album[]>("list_albums")); } catch (e) { setError(String(e)); } } }, [native]);
+  const refreshDups = useCallback(async () => { if (native) { try { setDups(await invoke<DupGroup[]>("list_duplicates")); } catch (e) { setError(String(e)); } } }, [native]);
+  useEffect(() => { if (active === "Albums" || pickerIds) void refreshAlbums(); }, [active, pickerIds, refreshAlbums]);
+  useEffect(() => { if (active === "Duplicates") void refreshDups(); }, [active, refreshDups, stats.assets]);
 
   useEffect(() => {
     const node = sentinel.current;
@@ -199,7 +288,7 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault(); searchInput.current?.focus(); searchInput.current?.select();
       }
-      if (e.key === "Escape") { setRemoving(null); setViewingId(null); }
+      if (e.key === "Escape") { setRemoving(null); setAlbumDialog(null); setPickerIds(null); setViewingId(v => (v ? null : v)); setSelecting(false); setSelected(new Set()); }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -212,6 +301,53 @@ export default function App() {
   function changeView(next: "grid" | "list") {
     setView(next);
     try { localStorage.setItem("lumen.view", next); } catch { /* preference only */ }
+  }
+
+  function go(label: string) { setActive(label); setAlbumId(null); if (!scanning) setScanMessage(""); setError(""); }
+
+  async function setFavorite(ids: string[], favorite: boolean) {
+    try {
+      await invoke("set_favorite", { ids, favorite });
+      const hit = new Set(ids), apply = (a: Asset) => hit.has(a.id) ? { ...a, favorite } : a;
+      setAssets(cur => cur.map(apply));
+      setDups(cur => cur.map(g => ({ ...g, items: g.items.map(apply) })));
+      setInfoKey(k => k + 1);
+    } catch (e) { setError(String(e)); }
+  }
+  async function addToAlbum(album: Album, ids: string[]) {
+    try {
+      await invoke("add_to_album", { albumId: album.id, ids });
+      setPickerIds(null); setSelected(new Set()); setSelecting(false); setInfoKey(k => k + 1);
+      setScanMessage(`Added ${ids.length} ${ids.length === 1 ? "item" : "items"} to “${album.name}”.`);
+      void refreshAlbums();
+    } catch (e) { setError(String(e)); }
+  }
+  async function createAlbum(name: string, thenAdd?: string[]) {
+    try {
+      const album = await invoke<Album>("create_album", { name });
+      setAlbumDialog(null); setDialogName("");
+      if (thenAdd?.length) await addToAlbum(album, thenAdd); else void refreshAlbums();
+    } catch (e) { setError(String(e)); }
+  }
+  async function renameAlbum(album: Album, name: string) {
+    try { await invoke("rename_album", { albumId: album.id, name }); setAlbumDialog(null); void refreshAlbums(); } catch (e) { setError(String(e)); }
+  }
+  async function deleteAlbum(album: Album) {
+    try { await invoke("delete_album", { albumId: album.id }); setAlbumDialog(null); setAlbumId(null); void refreshAlbums(); setScanMessage(`Deleted album “${album.name}”. Its photos are still in your library.`); } catch (e) { setError(String(e)); }
+  }
+  async function removeSelectionFromAlbum() {
+    if (!albumId || !selected.size) return;
+    try { await invoke("remove_from_album", { albumId, ids: [...selected] }); setSelected(new Set()); setSelecting(false); await reload(); void refreshAlbums(); } catch (e) { setError(String(e)); }
+  }
+  function pick(a: Asset, shift: boolean) {
+    const anchor = lastPicked.current ? assets.findIndex(x => x.id === lastPicked.current) : -1, here = assets.findIndex(x => x.id === a.id);
+    setSelected(cur => {
+      const next = new Set(cur);
+      if (shift && anchor >= 0 && here >= 0) { for (let i = Math.min(anchor, here); i <= Math.max(anchor, here); i++) next.add(assets[i].id); }
+      else if (next.has(a.id)) next.delete(a.id); else next.add(a.id);
+      return next;
+    });
+    lastPicked.current = a.id;
   }
 
   async function removeSource(source: Source) {
@@ -255,11 +391,27 @@ export default function App() {
   }
   const filteredSources = useMemo(() => sources.filter(s => s.name.toLowerCase().includes(query.toLowerCase())), [sources, query]);
 
+  const timelineActive = active === "Library" || active === "Timeline" || active === "Favorites" || (active === "Albums" && albumId !== null);
+
+  const albumsView = <div className="albums">
+    <div className="albums-head"><h2>Your albums</h2><button className="primary-button" onClick={() => { setDialogName(""); setAlbumDialog({ kind: "create" }); }}><Plus size={16}/> New album</button></div>
+    {albums.length ? <div className="album-grid">{albums.map(al => <button key={al.id} className="album-card" onClick={() => setAlbumId(al.id)}>
+      {al.cover ? <img src={convertFileSrc(al.cover)} alt="" loading="lazy"/> : <div className="album-empty-cover"><FolderHeart size={28}/></div>}
+      <b>{al.name}</b><small>{al.count.toLocaleString()} {al.count === 1 ? "item" : "items"}</small></button>)}</div>
+      : <div className="library-empty"><FolderHeart size={30}/><h2>No albums yet</h2><p>Create an album, then add photos to it from the Library with Select, or from the viewer.</p></div>}
+  </div>;
+
+  const duplicatesView = dups.length ? <div className="dups">
+    <p className="muted">These files are exact copies of each other (identical contents). Lumen only shows them — nothing is deleted.</p>
+    {dups.map(g => <section key={g.sha256} className="dup-group"><h3>{g.items.length} identical files</h3>
+      <div className="dup-items">{g.items.map(a => <button key={a.id} className="dup-item" onClick={() => setViewingId(a.id)}><div className="dup-thumb"><Thumb asset={a}/></div><b>{a.filename}</b><small>{a.sort_date?.slice(0, 10) ?? ""}</small></button>)}</div></section>)}
+  </div> : <div className="library-empty"><Copy size={30}/><h2>No duplicates found</h2><p>No two files in your library have identical contents.</p></div>;
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><img className="brand-mark" src="/logo.svg" alt="" width="32" height="32"/><span>LUMEN</span></div>
       <div className="sidebar-label">LIBRARY</div>
-      <nav>{nav.map(item => <button key={item.label} className={`nav-item ${active === item.label ? "selected" : ""}`} onClick={() => setActive(item.label)}><item.icon size={17}/><span>{item.label}</span>{item.label === "Library" && <span className="nav-count">{stats.assets.toLocaleString()}</span>}</button>)}</nav>
+      <nav>{nav.map(item => <button key={item.label} className={`nav-item ${active === item.label ? "selected" : ""}`} onClick={() => go(item.label)}><item.icon size={17}/><span>{item.label}</span>{item.label === "Library" && <span className="nav-count">{stats.assets.toLocaleString()}</span>}</button>)}</nav>
       <div className="sidebar-label source-heading">SOURCES <button title="Add folder" onClick={addFolder}><Plus size={15}/></button></div>
       <div className="source-list">{sources.map(s => <button className="source-item" key={s.id} onClick={() => { setActive("Sources"); setQuery(""); }}><HardDrive size={15}/><span title={s.root_path}>{s.name}</span><i className={s.status === "online" ? "online" : ""}/></button>)}
       {!sources.length && <p className="muted small">No sources connected yet.</p>}</div>
@@ -268,15 +420,31 @@ export default function App() {
     <main className="main">
       <header className="topbar"><div className="breadcrumb">{active}<ChevronDown size={14}/></div><div className="top-actions"><div className="search"><Search size={16}/><input ref={searchInput} value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search your library"/><kbd>⌘ K</kbd></div><button className="icon-button" title="Rescan sources" disabled={scanning} onClick={() => void rescan(sources)}><RefreshCw size={16}/></button><button className="avatar">L</button></div></header>
       <section className="content">
-        <div className="page-heading"><div><div className="eyebrow">YOUR PHOTOGRAPHIC WORLD</div><h1>{active}</h1><p className="subtitle">{stats.assets.toLocaleString()} photos and videos · {stats.sources} connected sources</p></div><div className="heading-actions"><div className="segmented" role="group" aria-label="Group photos by">{GRAINS.map(g => <button key={g.id} className={grain === g.id ? "selected" : ""} aria-pressed={grain === g.id} onClick={() => changeGrain(g.id)}>{g.label}</button>)}</div><button className={`secondary-button ${view === "grid" ? "selected" : ""}`} title="Grid view" aria-pressed={view === "grid"} onClick={() => changeView("grid")}><LayoutGrid size={16}/></button><button className={`secondary-button ${view === "list" ? "selected" : ""}`} title="List view" aria-pressed={view === "list"} onClick={() => changeView("list")}><List size={16}/></button><button className="primary-button" onClick={addFolder}><Plus size={16}/> Add source</button></div></div>
+        <div className="page-heading"><div><div className="eyebrow">YOUR PHOTOGRAPHIC WORLD</div><h1>{active === "Albums" && currentAlbum ? currentAlbum.name : active}</h1><p className="subtitle">{scope === "all" ? `${stats.assets.toLocaleString()} photos and videos · ${stats.sources} connected sources` : `${total.toLocaleString()} ${total === 1 ? "photo or video" : "photos and videos"}`}</p></div><div className="heading-actions">{timelineActive && <><div className="segmented" role="group" aria-label="Group photos by">{GRAINS.map(g => <button key={g.id} className={grain === g.id ? "selected" : ""} aria-pressed={grain === g.id} onClick={() => changeGrain(g.id)}>{g.label}</button>)}</div><button className={`secondary-button ${view === "grid" ? "selected" : ""}`} title="Grid view" aria-pressed={view === "grid"} onClick={() => changeView("grid")}><LayoutGrid size={16}/></button><button className={`secondary-button ${view === "list" ? "selected" : ""}`} title="List view" aria-pressed={view === "list"} onClick={() => changeView("list")}><List size={16}/></button></>}{timelineActive && assets.length > 0 && <button className={`secondary-button has-label ${selecting ? "selected" : ""}`} onClick={() => { setSelecting(v => !v); setSelected(new Set()); }} title="Select photos" aria-pressed={selecting}><CheckSquare size={16}/> Select</button>}<button className="primary-button" onClick={addFolder}><Plus size={16}/> Add source</button></div></div>
+        {selecting && <div className="select-bar"><b>{selected.size.toLocaleString()} selected</b><span className="muted small">Click to select, Shift-click for a range</span><div className="spacer"/><button className="secondary-button has-label" disabled={!selected.size} onClick={() => void setFavorite([...selected], true)}><Heart size={15}/> Favorite</button><button className="secondary-button has-label" disabled={!selected.size} onClick={() => void setFavorite([...selected], false)}>Unfavorite</button><button className="secondary-button has-label" disabled={!selected.size} onClick={() => setPickerIds([...selected])}><FolderPlus size={15}/> Add to album</button>{albumId && <button className="secondary-button has-label" disabled={!selected.size} onClick={() => void removeSelectionFromAlbum()}>Remove from album</button>}<button className="secondary-text" onClick={() => { setSelecting(false); setSelected(new Set()); }}>Done</button></div>}
+        {active === "Albums" && currentAlbum && <div className="album-bar"><button className="secondary-text" onClick={() => setAlbumId(null)}><ArrowLeft size={15}/> All albums</button><div className="spacer"/><button className="secondary-button has-label" onClick={() => { setDialogName(currentAlbum.name); setAlbumDialog({ kind: "rename", album: currentAlbum }); }}><Pencil size={14}/> Rename</button><button className="secondary-button has-label" onClick={() => setAlbumDialog({ kind: "delete", album: currentAlbum })}><Trash2 size={14}/> Delete album</button></div>}
         {error && <div className="notice error">{error}</div>}
         {scanMessage && <div className="notice">{scanning ? "⏳ " : "✓ "}{scanMessage}</div>}
-        {active === "Sources" ? <div className="source-management"><h2>Connected sources</h2>{filteredSources.map(s=><div className="source-row" key={s.id}><HardDrive/><div><b>{s.name}</b><small>{s.root_path}</small></div><span>{s.status}</span><button className="secondary-button" disabled={scanning} onClick={() => void rescan([s])} title="Scan source"><RefreshCw size={15}/></button><button className="secondary-button" disabled={scanning} onClick={() => setRemoving(s)} title="Remove source"><Trash2 size={15}/></button></div>)}</div> : active === "Library" || active === "Timeline" ? (native && !loaded ? null : assets.length ? <>{groupAssets(assets, grain).map(group => <section className="date-group" key={group.key}><h3 className="date-header">{group.label}</h3><div className={view === "grid" ? "photo-grid" : "photo-list"}>{group.items.map(a => <button className="photo-tile" key={a.id} onClick={() => setViewingId(a.id)} title={`${a.filename}${a.sort_date ? ` · ${a.sort_date.slice(0, 16)}${a.date_source === "filename" ? " (from filename)" : a.date_source === "modified" ? " (file date)" : ""}` : ""}`}><Thumb asset={a}/>{a.media_type === "video" && <em className="video-badge"><Play size={10} fill="currentColor"/>{formatDuration(a.duration_seconds)}</em>}<span>{a.filename}</span>{view === "list" && <time>{a.sort_date ?? ""}</time>}</button>)}</div></section>)}{assets.length < total && <div ref={sentinel} className="load-more"><button onClick={() => void loadMore()}>Load more ({assets.length.toLocaleString()} of {total.toLocaleString()})</button></div>}</> : stats.assets ? <div className="library-empty"><Search size={30}/><h2>No matches for “{search}”</h2><p>Try a different filename.</p></div> : <div className="welcome"><div className="welcome-art"><div className="art-orb orb-one"/><div className="art-orb orb-two"/><div className="art-photo"><ImagePlus size={35}/><span>YOUR PHOTOS</span></div></div><h2>{scanning ? "Building your photo catalogue…" : "Your photos, finally together."}</h2><p>Connect your photo folders. Lumen scans nested folders, reads available metadata and generates previews while leaving original files where they are.</p><button className="primary-button large" onClick={addFolder} disabled={scanning}><Plus size={17}/> {scanning ? "Scanning…" : "Connect a photo folder"}</button><div className="welcome-foot"><ShieldCheck size={15}/> Read-only catalogue · Originals are never moved</div><div className="source-options"><div><HardDrive size={18}/><b>Mac folders</b><span>Recursive indexing available</span></div><div><Images size={18}/><b>Apple Photos</b><span>Native connector not yet implemented</span><em>Next milestone</em></div><div><FolderHeart size={18}/><b>External drives</b><span>Folder scanning when mounted</span><em>Next milestone</em></div></div></div>) : <div className="library-empty"><Sparkles size={30}/><h2>{active} is coming next</h2><p>The catalogue and indexing foundation is being built first.</p></div>}
+        {active === "Sources" ? <div className="source-management"><h2>Connected sources</h2>{filteredSources.map(s=><div className="source-row" key={s.id}><HardDrive/><div><b>{s.name}</b><small>{s.root_path}</small></div><span>{s.status}</span><button className="secondary-button" disabled={scanning} onClick={() => void rescan([s])} title="Scan source"><RefreshCw size={15}/></button><button className="secondary-button" disabled={scanning} onClick={() => setRemoving(s)} title="Remove source"><Trash2 size={15}/></button></div>)}</div> : timelineActive ? (native && !loaded ? null : assets.length ? <>{groupAssets(assets, grain).map(group => <section className="date-group" key={group.key}><h3 className="date-header">{group.label}</h3><div className={view === "grid" ? "photo-grid" : "photo-list"}>{group.items.map(a => <button className={`photo-tile ${selected.has(a.id) ? "picked" : ""}`} key={a.id} onClick={e => selecting ? pick(a, e.shiftKey) : setViewingId(a.id)} title={`${a.filename}${a.sort_date ? ` · ${a.sort_date.slice(0, 16)}${a.date_source === "filename" ? " (from filename)" : a.date_source === "modified" ? " (file date)" : ""}` : ""}`}><Thumb asset={a}/><span className={`tile-heart ${a.favorite ? "on" : ""}`} role="button" aria-label={a.favorite ? "Remove from favorites" : "Add to favorites"} onClick={e => { e.stopPropagation(); void setFavorite([a.id], !a.favorite); }}><Heart size={14} fill={a.favorite ? "currentColor" : "none"}/></span>{selecting && <i className={`tile-check ${selected.has(a.id) ? "on" : ""}`}>{selected.has(a.id) && <Check size={13}/>}</i>}{a.media_type === "video" && <em className="video-badge"><Play size={10} fill="currentColor"/>{formatDuration(a.duration_seconds)}</em>}<span>{a.filename}</span>{view === "list" && <time>{a.sort_date ?? ""}</time>}</button>)}</div></section>)}{assets.length < total && <div ref={sentinel} className="load-more"><button onClick={() => void loadMore()}>Load more ({assets.length.toLocaleString()} of {total.toLocaleString()})</button></div>}</> : scope !== "all" && !search ? <div className="library-empty">{active === "Favorites" ? <><Heart size={30}/><h2>No favorites yet</h2><p>Click the heart on any photo or video, or press L while viewing it.</p></> : <><FolderHeart size={30}/><h2>This album is empty</h2><p>In the Library, choose Select, pick some photos and use Add to album.</p></>}</div> : stats.assets ? <div className="library-empty"><Search size={30}/><h2>No matches for “{search}”</h2><p>Try a different filename.</p></div> : <div className="welcome"><div className="welcome-art"><div className="art-orb orb-one"/><div className="art-orb orb-two"/><div className="art-photo"><ImagePlus size={35}/><span>YOUR PHOTOS</span></div></div><h2>{scanning ? "Building your photo catalogue…" : "Your photos, finally together."}</h2><p>Connect your photo folders. Lumen scans nested folders, reads available metadata and generates previews while leaving original files where they are.</p><button className="primary-button large" onClick={addFolder} disabled={scanning}><Plus size={17}/> {scanning ? "Scanning…" : "Connect a photo folder"}</button><div className="welcome-foot"><ShieldCheck size={15}/> Read-only catalogue · Originals are never moved</div><div className="source-options"><div><HardDrive size={18}/><b>Mac folders</b><span>Recursive indexing available</span></div><div><Images size={18}/><b>Apple Photos</b><span>Native connector not yet implemented</span><em>Next milestone</em></div><div><FolderHeart size={18}/><b>External drives</b><span>Folder scanning when mounted</span><em>Next milestone</em></div></div></div>) : active === "Albums" ? albumsView : inDuplicates ? duplicatesView : <div className="library-empty"><Sparkles size={30}/><h2>{active} is coming next</h2><p>The catalogue and indexing foundation is being built first.</p></div>}
       </section>
     </main>
-    {viewing && <Viewer asset={viewing} position={viewIndex} total={total} onClose={() => setViewingId(null)}
-      onPrev={viewIndex > 0 ? () => setViewingId(assets[viewIndex - 1].id) : null}
-      onNext={viewIndex < assets.length - 1 ? () => setViewingId(assets[viewIndex + 1].id) : null}/>}
+    {viewing && <Viewer asset={viewing} position={viewIndex} total={viewTotal} onClose={() => setViewingId(null)} refreshKey={infoKey}
+      onFavorite={() => void setFavorite([viewing.id], !viewing.favorite)} onAddToAlbum={() => setPickerIds([viewing.id])}
+      onPrev={viewIndex > 0 ? () => setViewingId(viewList[viewIndex - 1].id) : null}
+      onNext={viewIndex < viewList.length - 1 ? () => setViewingId(viewList[viewIndex + 1].id) : null}/>}
+    {pickerIds && <div className="modal-backdrop" onClick={() => setPickerIds(null)}><div className="modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
+      <h2>Add {pickerIds.length === 1 ? "to album" : `${pickerIds.length} items to album`}</h2>
+      <div className="picker-list">{albums.map(al => <button key={al.id} className="picker-item" onClick={() => void addToAlbum(al, pickerIds)}><FolderHeart size={16}/><span>{al.name}</span><small>{al.count}</small></button>)}{!albums.length && <p className="muted small">No albums yet — create the first one below.</p>}</div>
+      <form className="inline-form" onSubmit={e => { e.preventDefault(); if (dialogName.trim()) void createAlbum(dialogName, pickerIds); }}>
+        <input autoFocus value={dialogName} onChange={e => setDialogName(e.target.value)} placeholder="New album name"/><button className="primary-button" disabled={!dialogName.trim()}>Create &amp; add</button></form>
+      <div className="modal-actions"><button className="secondary-text" onClick={() => setPickerIds(null)}>Cancel</button></div></div></div>}
+    {albumDialog && <div className="modal-backdrop" onClick={() => setAlbumDialog(null)}><div className="modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
+      {albumDialog.kind === "delete" ? <><h2>Delete “{albumDialog.album.name}”?</h2><p>Only the album is removed. Its photos stay in your library and on disk.</p>
+        <div className="modal-actions"><button className="secondary-text" autoFocus onClick={() => setAlbumDialog(null)}>Cancel</button><button className="danger-button" onClick={() => void deleteAlbum(albumDialog.album)}>Delete album</button></div></>
+      : <form onSubmit={e => { e.preventDefault(); if (!dialogName.trim()) return; if (albumDialog.kind === "create") void createAlbum(dialogName); else void renameAlbum(albumDialog.album, dialogName); }}>
+        <h2>{albumDialog.kind === "create" ? "New album" : "Rename album"}</h2><div className="inline-form"><input autoFocus value={dialogName} onChange={e => setDialogName(e.target.value)} placeholder="Album name"/></div>
+        <div className="modal-actions"><button type="button" className="secondary-text" onClick={() => setAlbumDialog(null)}>Cancel</button><button className="primary-button" disabled={!dialogName.trim()}>{albumDialog.kind === "create" ? "Create" : "Save"}</button></div></form>}
+    </div></div>}
     {removing && <div className="modal-backdrop" onClick={() => setRemoving(null)}><div className="modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}><h2>Remove “{removing.name}” from Lumen?</h2><p>Its photos will disappear from your library unless another source also contains them. No files in <code>{removing.root_path}</code> will be deleted or changed.</p><div className="modal-actions"><button className="secondary-text" autoFocus onClick={() => setRemoving(null)}>Cancel</button><button className="danger-button" onClick={() => void removeSource(removing)}>Remove source</button></div></div></div>}
   </div>;
 }

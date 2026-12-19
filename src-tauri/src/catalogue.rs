@@ -29,8 +29,20 @@ pub struct Asset {
     /// When the photo was taken (EXIF/video date), else when the file was modified. Drives ordering and month grouping.
     pub sort_date: Option<String>,
     /// Where `sort_date` came from: "metadata", "filename" or "modified" (the least reliable).
-    pub date_source: Option<String>
+    pub date_source: Option<String>,
+    pub favorite: bool
 }
+#[derive(Serialize)]
+pub struct Album { pub id: String, pub name: String, pub count: i64, pub cover: Option<String> }
+#[derive(Serialize)]
+pub struct AssetDetails {
+    pub id: String, pub filename: String, pub folder: String, pub source: String, pub path: String,
+    pub media_type: String, pub file_size: Option<i64>, pub width: Option<u32>, pub height: Option<u32>,
+    pub duration_seconds: Option<f64>, pub date: Option<String>, pub date_source: Option<String>,
+    pub favorite: bool, pub albums: Vec<String>
+}
+#[derive(Serialize)]
+pub struct DuplicateGroup { pub sha256: String, pub items: Vec<Asset> }
 #[derive(Serialize)]
 pub struct AssetFile { pub path: String, pub media_type: String, pub mime_type: String }
 
@@ -678,29 +690,158 @@ impl Db {
         Ok(AssetFile { path: full.to_string_lossy().to_string(), media_type, mime_type: mime_type.unwrap_or_default() })
     }
 
-    pub fn list_assets(&self, query: &str, offset: i64, limit: i64) -> anyhow::Result<AssetPage> {
+    /// `scope` is "all", "favorites" or "album:<id>".
+    pub fn list_assets(&self, query: &str, scope: &str, offset: i64, limit: i64) -> anyhow::Result<AssetPage> {
         let needle = query.to_lowercase();
+        let favorites = (scope == "favorites") as i64;
+        let album = scope.strip_prefix("album:").unwrap_or("").to_string();
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let filter = "copy_rank=1 AND (?1='' OR instr(lumen_fold(v.filename), ?1) > 0)";
+        let filter = "copy_rank=1 AND (:q='' OR instr(lumen_fold(v.filename), :q) > 0)
+            AND (:fav=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id))
+            AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))";
         let total = conn.query_row(
-            &format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"), [&needle], |r| r.get(0))?;
+            &format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"),
+            rusqlite::named_params! {":q": needle, ":fav": favorites, ":album": album}, |r| r.get(0))?;
         let mut stmt = conn.prepare(&format!(
             "{VISIBLE_ASSETS}
-             SELECT v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
-                    COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date,
-                    v.taken_source
+             SELECT {ASSET_COLUMNS}
              FROM visible v LEFT JOIN thumbnails t ON t.asset_id=v.id
              WHERE {filter}
              ORDER BY sort_date DESC, v.filename DESC, v.id
-             LIMIT ?3 OFFSET ?2"
+             LIMIT :lim OFFSET :off"
         ))?;
-        let rows = stmt.query_map(params![needle, offset.max(0), limit.clamp(1, 1000)], |r| Ok(Asset {
-            id:r.get(0)?, filename:r.get(1)?, captured_at:r.get(2)?,
-            width:r.get(3)?, height:r.get(4)?, thumbnail_path:r.get(5)?, media_type:r.get(6)?,
-            duration_seconds:r.get(7)?, sort_date:r.get(8)?, date_source:r.get(9)?
-        }))?;
+        let rows = stmt.query_map(
+            rusqlite::named_params! {":q": needle, ":fav": favorites, ":album": album, ":lim": limit.clamp(1, 1000), ":off": offset.max(0)},
+            asset_from_row)?;
         Ok(AssetPage { items: rows.collect::<Result<Vec<_>,_>>()?, total })
     }
+
+    pub fn set_favorite(&self, ids: &[String], favorite: bool) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = conn.transaction()?;
+        for id in ids {
+            if favorite {
+                tx.execute("INSERT OR IGNORE INTO favorites(asset_id, created_at) SELECT id, datetime('now') FROM assets WHERE id=?1", [id])?;
+            } else {
+                tx.execute("DELETE FROM favorites WHERE asset_id=?1", [id])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn list_albums(&self) -> anyhow::Result<Vec<Album>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!("{VISIBLE_ASSETS}
+            SELECT al.id, al.name,
+                   (SELECT COUNT(*) FROM album_assets x JOIN visible v ON v.id=x.asset_id AND v.copy_rank=1 WHERE x.album_id=al.id),
+                   (SELECT t.thumbnail_path FROM album_assets x JOIN visible v ON v.id=x.asset_id AND v.copy_rank=1
+                      JOIN thumbnails t ON t.asset_id=v.id WHERE x.album_id=al.id AND t.thumbnail_path IS NOT NULL
+                      ORDER BY COALESCE(v.taken_at, v.captured_at, '') DESC LIMIT 1)
+            FROM albums al WHERE al.kind='user' ORDER BY al.name COLLATE NOCASE"))?;
+        let rows = stmt.query_map([], |r| Ok(Album { id: r.get(0)?, name: r.get(1)?, count: r.get(2)?, cover: r.get(3)? }))?;
+        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+    }
+
+    pub fn create_album(&self, name: &str) -> anyhow::Result<Album> {
+        let name = name.trim();
+        if name.is_empty() { anyhow::bail!("Give the album a name"); }
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        if conn.prepare("SELECT 1 FROM albums WHERE kind='user' AND name=?1 COLLATE NOCASE")?.exists([name])? {
+            anyhow::bail!("There is already an album called “{name}”");
+        }
+        let id = Uuid::new_v4().to_string();
+        conn.execute("INSERT INTO albums(id,name,kind,created_at) VALUES (?1,?2,'user',datetime('now'))", params![id, name])?;
+        Ok(Album { id, name: name.to_string(), count: 0, cover: None })
+    }
+
+    pub fn rename_album(&self, id: &str, name: &str) -> anyhow::Result<()> {
+        let name = name.trim();
+        if name.is_empty() { anyhow::bail!("Give the album a name"); }
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        if conn.prepare("SELECT 1 FROM albums WHERE kind='user' AND name=?1 COLLATE NOCASE AND id<>?2")?.exists(params![name, id])? {
+            anyhow::bail!("There is already an album called “{name}”");
+        }
+        conn.execute("UPDATE albums SET name=?2 WHERE id=?1", params![id, name])?;
+        Ok(())
+    }
+
+    /// Deleting an album never touches the photos in it.
+    pub fn delete_album(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        conn.execute("DELETE FROM albums WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn add_to_album(&self, album_id: &str, ids: &[String]) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = conn.transaction()?;
+        for id in ids {
+            tx.execute("INSERT OR IGNORE INTO album_assets(album_id,asset_id,position)
+                        SELECT ?1, id, (SELECT COALESCE(MAX(position),0)+1 FROM album_assets WHERE album_id=?1) FROM assets WHERE id=?2",
+                       params![album_id, id])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn remove_from_album(&self, album_id: &str, ids: &[String]) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = conn.transaction()?;
+        for id in ids { tx.execute("DELETE FROM album_assets WHERE album_id=?1 AND asset_id=?2", params![album_id, id])?; }
+        Ok(tx.commit()?)
+    }
+
+    pub fn asset_details(&self, id: &str) -> anyhow::Result<AssetDetails> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut d = conn.query_row(
+            "SELECT a.id,a.filename,a.relative_path,s.name,s.root_path,a.media_type,a.file_size,a.width,a.height,a.duration_seconds,
+                    COALESCE(a.taken_at, a.captured_at, datetime(CAST(a.modified_at AS INTEGER)/1000000000,'unixepoch')), a.taken_source,
+                    EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=a.id)
+             FROM assets a JOIN sources s ON s.id=a.source_id WHERE a.id=?1", [id],
+            |r| {
+                let rel: String = r.get(2)?; let root: String = r.get(4)?;
+                let folder = Path::new(&rel).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                Ok(AssetDetails { id: r.get(0)?, filename: r.get(1)?, folder, source: r.get(3)?,
+                    path: Path::new(&root).join(&rel).to_string_lossy().to_string(), media_type: r.get(5)?, file_size: r.get(6)?,
+                    width: r.get(7)?, height: r.get(8)?, duration_seconds: r.get(9)?, date: r.get(10)?, date_source: r.get(11)?,
+                    favorite: r.get(12)?, albums: vec![] })
+            }).optional()?.ok_or_else(|| anyhow::anyhow!("This file is no longer in the library"))?;
+        let mut stmt = conn.prepare("SELECT al.name FROM album_assets x JOIN albums al ON al.id=x.album_id WHERE x.asset_id=?1 ORDER BY al.name COLLATE NOCASE")?;
+        d.albums = stmt.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>,_>>()?;
+        Ok(d)
+    }
+
+    /// Files whose contents are byte-for-byte identical, newest group first. Review only: nothing is deleted.
+    pub fn list_duplicates(&self) -> anyhow::Result<Vec<DuplicateGroup>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!(
+            "{VISIBLE_ASSETS}, dup AS (SELECT sha256 FROM visible WHERE copy_rank=1 AND sha256 IS NOT NULL GROUP BY sha256 HAVING COUNT(*)>1)
+             SELECT v.sha256, {ASSET_COLUMNS}
+             FROM visible v LEFT JOIN thumbnails t ON t.asset_id=v.id
+             WHERE v.copy_rank=1 AND v.sha256 IN (SELECT sha256 FROM dup)
+             ORDER BY v.sha256, sort_date DESC, v.id"
+        ))?;
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, asset_from_row_at(r, 1)?)))?;
+        for row in rows {
+            let (sha, asset) = row?;
+            match groups.last_mut() { Some(g) if g.sha256 == sha => g.items.push(asset), _ => groups.push(DuplicateGroup { sha256: sha, items: vec![asset] }) }
+        }
+        groups.sort_by(|a, b| b.items.len().cmp(&a.items.len()));
+        Ok(groups)
+    }
+}
+
+const ASSET_COLUMNS: &str = "v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
+    COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date,
+    v.taken_source, EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id)";
+
+fn asset_from_row(r: &rusqlite::Row) -> rusqlite::Result<Asset> { asset_from_row_at(r, 0) }
+fn asset_from_row_at(r: &rusqlite::Row, o: usize) -> rusqlite::Result<Asset> {
+    Ok(Asset {
+        id: r.get(o)?, filename: r.get(o+1)?, captured_at: r.get(o+2)?, width: r.get(o+3)?, height: r.get(o+4)?,
+        thumbnail_path: r.get(o+5)?, media_type: r.get(o+6)?, duration_seconds: r.get(o+7)?,
+        sort_date: r.get(o+8)?, date_source: r.get(o+9)?, favorite: r.get(o+10)?,
+    })
 }
 
 #[cfg(test)]
@@ -730,7 +871,7 @@ mod tests {
         assert_eq!(first.skipped, 0);
         assert_eq!(first.errors, 0);
 
-        let assets = db.list_assets("", 0, 20).unwrap().items;
+        let assets = db.list_assets("", "all", 0, 20).unwrap().items;
         assert_eq!(assets.len(), 2);
         let indexed_photo = assets.iter().find(|a| a.filename == "sample.png").unwrap();
         assert_eq!(indexed_photo.width, Some(2));
@@ -748,7 +889,7 @@ mod tests {
         let changed = db.scan_source(&source_id).unwrap();
         assert_eq!(changed.indexed, 1);
         assert_eq!(changed.skipped, 1);
-        let changed_photo = db.list_assets("", 0, 20).unwrap().items.into_iter().find(|a| a.filename == "sample.png").unwrap();
+        let changed_photo = db.list_assets("", "all", 0, 20).unwrap().items.into_iter().find(|a| a.filename == "sample.png").unwrap();
         assert_eq!(changed_photo.width, Some(8));
         assert_eq!(changed_photo.height, Some(9));
 
@@ -792,7 +933,7 @@ mod tests {
         let (_t, root, db, id) = fixture();
         ImageBuffer::from_pixel(20, 20, image::Rgba([1u8, 2, 3, 100])).save(root.join("a.png")).unwrap();
         db.scan_source(&id).unwrap();
-        assert!(db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.is_some());
+        assert!(db.list_assets("", "all", 0, 10).unwrap().items[0].thumbnail_path.is_some());
     }
 
     #[test]
@@ -800,7 +941,7 @@ mod tests {
         let (_t, root, db, id) = fixture();
         write_jpeg_with_orientation(&root.join("portrait.jpg"), 120, 60, 6);
         db.scan_source(&id).unwrap();
-        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
+        let thumb = db.list_assets("", "all", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
         let (w, h) = image::image_dimensions(thumb).unwrap();
         assert!(h > w, "expected portrait, got {w}x{h}");
     }
@@ -810,7 +951,7 @@ mod tests {
         let (_t, root, db, id) = fixture();
         ImageBuffer::from_pixel(20, 20, Rgb([1u8, 2, 3])).save(root.join("a.png")).unwrap();
         db.scan_source(&id).unwrap();
-        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
+        let thumb = db.list_assets("", "all", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
         fs::remove_file(&thumb).unwrap();
         db.scan_source(&id).unwrap();
         assert!(Path::new(&thumb).is_file());
@@ -828,7 +969,7 @@ mod tests {
             c.execute("UPDATE assets SET captured_at=NULL, modified_at='1796083200000000000' WHERE filename='new-no-exif.jpg'", []).unwrap();
         }
         db.refresh_dates().unwrap();
-        let names: Vec<_> = db.list_assets("", 0, 10).unwrap().items.into_iter().map(|a| a.filename).collect();
+        let names: Vec<_> = db.list_assets("", "all", 0, 10).unwrap().items.into_iter().map(|a| a.filename).collect();
         assert_eq!(names, ["new-no-exif.jpg", "old-exif.jpg"]);
     }
 
@@ -869,13 +1010,13 @@ mod tests {
         }
         let mut ids = HashSet::new();
         for offset in (0..1600).step_by(200) {
-            let page = db.list_assets("", offset, 200).unwrap();
+            let page = db.list_assets("", "all", offset, 200).unwrap();
             assert_eq!(page.total, 1501);
             ids.extend(page.items.into_iter().map(|a| a.id));
         }
         assert_eq!(ids.len(), 1501);
-        assert_eq!(db.list_assets("été", 0, 200).unwrap().total, 1);
-        assert_eq!(db.list_assets("%", 0, 200).unwrap().total, 1);
+        assert_eq!(db.list_assets("été", "all", 0, 200).unwrap().total, 1);
+        assert_eq!(db.list_assets("%", "all", 0, 200).unwrap().total, 1);
     }
 
     #[test]
@@ -886,10 +1027,10 @@ mod tests {
         let child = db.add_source(&root.join("trip")).unwrap();
         db.scan_source(&parent).unwrap();
         db.scan_source(&child).unwrap();
-        assert_eq!(db.list_assets("", 0, 10).unwrap().total, 2);
+        assert_eq!(db.list_assets("", "all", 0, 10).unwrap().total, 2);
         assert_eq!(db.stats().unwrap().0, 2);
         db.remove_source(&parent).unwrap();
-        let left = db.list_assets("", 0, 10).unwrap();
+        let left = db.list_assets("", "all", 0, 10).unwrap();
         assert_eq!(left.total, 1);
         assert!(Path::new(left.items[0].thumbnail_path.as_ref().unwrap()).is_file(), "shared thumbnail must survive");
     }
@@ -899,7 +1040,7 @@ mod tests {
         let (_t, root, db, id) = fixture();
         write_png(&root.join("a.png"), 1);
         db.scan_source(&id).unwrap();
-        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
+        let thumb = db.list_assets("", "all", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
         let before = fs::read(root.join("a.png")).unwrap();
         db.remove_source(&id).unwrap();
         assert_eq!(db.stats().unwrap(), (0, 0));
@@ -963,13 +1104,13 @@ mod tests {
             .args(["-s", "format", "heic"]).arg(&jpeg).arg("--out").arg(root.join("IMG_0001.HEIC")).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         db.scan_source(&id).unwrap();
-        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().expect("HEIC thumbnail");
+        let thumb = db.list_assets("", "all", 0, 10).unwrap().items[0].thumbnail_path.clone().expect("HEIC thumbnail");
         let (w, h) = image::image_dimensions(&thumb).unwrap();
         assert!(h > w, "expected portrait, got {w}x{h}");
 
         db.conn.lock().unwrap().execute("UPDATE thumbnails SET thumbnail_path=NULL", []).unwrap();
         db.scan_source(&id).unwrap();
-        assert!(db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.is_some());
+        assert!(db.list_assets("", "all", 0, 10).unwrap().items[0].thumbnail_path.is_some());
     }
 
     const CLIP: &[u8] = include_bytes!("../fixtures/clip.mp4");
@@ -978,7 +1119,7 @@ mod tests {
     /// Thumbnails need QuickLook on macOS, or ffmpeg elsewhere.
     fn can_thumbnail_video() -> bool { cfg!(target_os = "macos") || find_tool("ffmpeg").is_some() }
 
-    fn only_asset(db: &Db) -> Asset { db.list_assets("", 0, 10).unwrap().items.remove(0) }
+    fn only_asset(db: &Db) -> Asset { db.list_assets("", "all", 0, 10).unwrap().items.remove(0) }
 
     #[test]
     fn video_gets_duration_size_date_and_thumbnail() {
@@ -1018,6 +1159,55 @@ mod tests {
         let a = only_asset(&db);
         assert!(a.duration_seconds.is_some());
         let _ = a.thumbnail_path; // QuickLook/ffmpeg may legitimately refuse a file with no tracks
+    }
+
+    fn png(path: &Path, colour: u8) { ImageBuffer::from_pixel(4, 3, Rgb([colour, 20, 30])).save(path).unwrap(); }
+
+    #[test]
+    fn favorites_albums_and_duplicates() {
+        let (_t, root, db, id) = fixture();
+        png(&root.join("a.png"), 10); png(&root.join("b.png"), 20);
+        png(&root.join("b copy.png"), 20); // identical bytes to b.png
+        db.scan_source(&id).unwrap();
+        let all = db.list_assets("", "all", 0, 10).unwrap();
+        let find = |name: &str| all.items.iter().find(|a| a.filename == name).unwrap().id.clone();
+        let (a, b) = (find("a.png"), find("b.png"));
+
+        db.set_favorite(&[a.clone()], true).unwrap();
+        db.set_favorite(&[a.clone()], true).unwrap(); // idempotent
+        let fav = db.list_assets("", "favorites", 0, 10).unwrap();
+        assert_eq!((fav.total, fav.items[0].filename.as_str(), fav.items[0].favorite), (1, "a.png", true));
+        assert!(!db.list_assets("", "all", 0, 10).unwrap().items.iter().find(|x| x.id == b).unwrap().favorite);
+        assert_eq!(db.list_assets("b", "favorites", 0, 10).unwrap().total, 0, "search applies inside a scope");
+        db.set_favorite(&[a.clone()], false).unwrap();
+        assert_eq!(db.list_assets("", "favorites", 0, 10).unwrap().total, 0);
+
+        let album = db.create_album("  Trip  ").unwrap();
+        assert_eq!(album.name, "Trip");
+        assert!(db.create_album("trip").is_err(), "names are unique ignoring case");
+        assert!(db.create_album("   ").is_err());
+        db.add_to_album(&album.id, &[a.clone(), b.clone(), a.clone()]).unwrap();
+        let scoped = db.list_assets("", &format!("album:{}", album.id), 0, 10).unwrap();
+        assert_eq!(scoped.total, 2);
+        assert_eq!(db.list_albums().unwrap()[0].count, 2);
+        assert_eq!(db.asset_details(&a).unwrap().albums, vec!["Trip".to_string()]);
+        db.remove_from_album(&album.id, &[a.clone()]).unwrap();
+        assert_eq!(db.list_assets("", &format!("album:{}", album.id), 0, 10).unwrap().total, 1);
+        db.rename_album(&album.id, "Kenya").unwrap();
+        assert_eq!(db.list_albums().unwrap()[0].name, "Kenya");
+        db.delete_album(&album.id).unwrap();
+        assert!(db.list_albums().unwrap().is_empty());
+        assert_eq!(db.list_assets("", "all", 0, 10).unwrap().total, 3, "deleting an album keeps the photos");
+
+        let groups = db.list_duplicates().unwrap();
+        assert_eq!(groups.len(), 1);
+        let mut names: Vec<_> = groups[0].items.iter().map(|x| x.filename.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["b copy.png", "b.png"]);
+
+        let d = db.asset_details(&b).unwrap();
+        assert_eq!((d.filename.as_str(), d.width, d.height, d.media_type.as_str()), ("b.png", Some(4), Some(3), "photo"));
+        assert!(d.path.ends_with("b.png") && d.file_size.unwrap() > 0);
     }
 
     #[test]
@@ -1160,7 +1350,7 @@ mod tests {
         }
         let mut order = Vec::new();
         for offset in 0..9 { // one at a time: the strictest paging test
-            let page = db.list_assets("", offset, 1).unwrap();
+            let page = db.list_assets("", "all", offset, 1).unwrap();
             order.extend(page.items.into_iter().map(|a| (a.id, a.sort_date.unwrap())));
         }
         let ids: Vec<&str> = order.iter().map(|(i, _)| i.as_str()).collect();
@@ -1188,7 +1378,7 @@ mod tests {
         set_modified(&root.join("IMG-20221222-WA0010.jpg"), copied_just_now);
         db.scan_source(&id).unwrap();
 
-        let got: Vec<(String, String, String)> = db.list_assets("", 0, 20).unwrap().items.into_iter()
+        let got: Vec<(String, String, String)> = db.list_assets("", "all", 0, 20).unwrap().items.into_iter()
             .map(|a| (a.filename, a.sort_date.unwrap(), a.date_source.unwrap())).collect();
         let by_name = |n: &str| got.iter().find(|g| g.0 == n).unwrap().clone();
         assert_eq!(by_name("IMG-20221222-WA0008.jpg").1, "2022-12-22 00:00:00");
@@ -1217,7 +1407,7 @@ mod tests {
             }
         }
         let db = Db::open(path.clone(), temp.path().join("cache")).unwrap();
-        let items = db.list_assets("", 0, 10).unwrap().items;
+        let items = db.list_assets("", "all", 0, 10).unwrap().items;
         assert_eq!(items[0].filename, "IMG_0001.jpg");
         assert_eq!(items[1].sort_date.as_deref(), Some("2022-12-22 00:00:00"));
         assert_eq!(items[1].date_source.as_deref(), Some("filename"));
