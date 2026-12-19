@@ -59,3 +59,38 @@ jobs:
           name: video-thumb
           path: ${{ runner.temp }}/video-thumb.jpg
           if-no-files-found: warn
+
+  macos-app:
+    # Runs the same installer script users run, then inspects the app it installed.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build and install with scripts/try-lumen.sh
+        run: scripts/try-lumen.sh
+        env:
+          LUMEN_DIR: ${{ github.workspace }}
+          LUMEN_SKIP_FETCH: "1"
+          LUMEN_NO_LAUNCH: "1"
+      - name: Inspect the installed app
+        run: |
+          test -d "$HOME/Applications/Lumen.app"
+          plutil -p "$HOME/Applications/Lumen.app/Contents/Info.plist" | grep -E 'CFBundle(Name|Identifier|IconFile|ShortVersionString)'
+          ls "$HOME/Applications/Lumen.app/Contents/Resources" | grep -E '\.icns$'
+          codesign -dv "$HOME/Applications/Lumen.app" 2>&1 | head -4 || true
+      - name: Start the installed app
+        # A runner has no logged-in desktop, so this may not be possible there; it is informational.
+        continue-on-error: true
+        run: |
+          "$HOME/Applications/Lumen.app/Contents/MacOS/lumen" &
+          pid=$!
+          sleep 12
+          kill -0 "$pid" && echo "Lumen was still running after 12 seconds"
+          kill "$pid" || true

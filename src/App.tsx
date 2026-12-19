@@ -181,7 +181,7 @@ export default function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">L</div><span>LUMEN</span></div>
+      <div className="brand"><img className="brand-mark" src="/logo.svg" alt="" width="32" height="32"/><span>LUMEN</span></div>
       <div className="sidebar-label">LIBRARY</div>
       <nav>{nav.map(item => <button key={item.label} className={`nav-item ${active === item.label ? "selected" : ""}`} onClick={() => setActive(item.label)}><item.icon size={17}/><span>{item.label}</span>{item.label === "Library" && <span className="nav-count">{stats.assets.toLocaleString()}</span>}</button>)}</nav>
       <div className="sidebar-label source-heading">SOURCES <button title="Add folder" onClick={addFolder}><Plus size={15}/></button></div>

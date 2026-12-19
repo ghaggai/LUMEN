@@ -1,5 +1,17 @@
 # Lumen
 
+<p align="center"><img src="branding/lumen-icon.png" alt="Lumen" width="120"/></p>
+
+## Try it on your Mac
+
+One command downloads, builds, installs to `~/Applications` and launches Lumen. It installs Node.js (Homebrew) and Rust (rustup) first if you don't have them, and the first build takes several minutes:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ghaggai/LUMEN/fix/followups/scripts/try-lumen.sh | bash
+```
+
+Run it again any time to update. The script is `scripts/try-lumen.sh`; read it first if you like. The logo source is in `branding/`.
+
 Lumen is a local-first macOS photo catalogue designed to unify images from Apple Photos and ordinary folders without moving or duplicating original files.
 
 ## Product principles
