@@ -1,4 +1,6 @@
 mod catalogue;
+mod dates;
+mod media;
 mod scanner;
 
 use std::sync::Arc;
@@ -9,7 +11,7 @@ use tauri::Manager;
 struct Stats { assets: i64, sources: i64 }
 
 #[tauri::command]
-fn choose_folder(app: tauri::AppHandle) -> Option<String> {
+async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
     app.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string())
 }
@@ -37,8 +39,37 @@ async fn scan_source(source_id: String, state: tauri::State<'_, Arc<catalogue::D
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn list_assets(limit: Option<i64>, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Vec<catalogue::Asset>, String> {
-    state.list_assets(limit.unwrap_or(500)).map_err(|e| e.to_string())
+async fn list_assets(query: String, offset: i64, limit: i64, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<catalogue::AssetPage, String> {
+    let db = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || db.list_assets(&query, offset, limit))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+/// The original file for an asset, with permission for the webview to stream it (video needs range requests).
+#[derive(Serialize)]
+struct Playable { url: String, media_type: String, mime_type: String }
+#[tauri::command]
+fn asset_file(asset_id: String, db: tauri::State<'_, Arc<catalogue::Db>>, media: tauri::State<'_, media::MediaServer>) -> Result<Playable, String> {
+    let file = db.asset_file(&asset_id).map_err(|e| e.to_string())?;
+    Ok(Playable { url: media.url_for(&asset_id), media_type: file.media_type, mime_type: file.mime_type })
+}
+/// Opens the original in the system's default app, for formats the built-in player cannot handle.
+#[tauri::command]
+fn open_asset_externally(asset_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> {
+    let file = state.asset_file(&asset_id).map_err(|e| e.to_string())?;
+    let mut cmd = if cfg!(target_os = "macos") { std::process::Command::new("open") }
+        else if cfg!(windows) { let mut c = std::process::Command::new("explorer"); c.arg(&file.path); return c.spawn().map(|_| ()).map_err(|e| e.to_string()); }
+        else { std::process::Command::new("xdg-open") };
+    cmd.arg(&file.path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn remove_source(source_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> {
+    let db = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || db.remove_source(&source_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 pub fn run() {
@@ -49,11 +80,13 @@ pub fn run() {
             let cache = app.path().app_cache_dir()?.join("thumbnails");
             std::fs::create_dir_all(&dir)?;
             let db = catalogue::Db::open(dir.join("lumen.sqlite"), cache)?;
-            app.manage(Arc::new(db));
+            let db = Arc::new(db);
+            app.manage(media::MediaServer::start(Arc::clone(&db))?);
+            app.manage(db);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets
+            choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");

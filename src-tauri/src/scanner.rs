@@ -15,10 +15,18 @@ fn is_media(entry: &DirEntry) -> bool {
         .unwrap_or(false)
 }
 
+/// Hidden files (including macOS `._*` AppleDouble files and `.Trashes`) and the
+/// internals of Apple Photos libraries are not user photos. The root is always walked.
+fn should_visit(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 { return true; }
+    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+    !name.starts_with('.') && !(entry.file_type().is_dir() && name.ends_with(".photoslibrary"))
+}
+
 /// Walks a source without following symbolic links. Traversal errors are retained
 /// so callers can report incomplete scans instead of silently claiming success.
 pub fn discover_media(root: &Path) -> impl Iterator<Item = Result<PathBuf, walkdir::Error>> + '_ {
-    WalkDir::new(root).follow_links(false).into_iter().filter_map(|entry| match entry {
+    WalkDir::new(root).follow_links(false).into_iter().filter_entry(should_visit).filter_map(|entry| match entry {
         Ok(entry) if is_media(&entry) => Some(Ok(entry.into_path())),
         Ok(_) => None,
         Err(error) => Some(Err(error)),

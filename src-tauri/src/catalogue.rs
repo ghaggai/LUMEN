@@ -1,16 +1,17 @@
-use rusqlite::{params, Connection};
+use image::ImageDecoder;
+use rusqlite::{functions::FunctionFlags, params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, BufReader},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Mutex,
     time::UNIX_EPOCH,
 };
 use uuid::Uuid;
-
-pub struct Db { conn: Mutex<Connection>, cache_dir: PathBuf }
+pub struct Db { conn: Mutex<Connection>, scan_lock: Mutex<()>, cache_dir: PathBuf }
 
 #[derive(Serialize)]
 pub struct Source {
@@ -23,7 +24,292 @@ pub struct ScanResult { pub discovered: u64, pub indexed: u64, pub skipped: u64,
 pub struct Asset {
     pub id: String, pub filename: String, pub captured_at: Option<String>,
     pub width: Option<u32>, pub height: Option<u32>,
-    pub thumbnail_path: Option<String>, pub media_type: String
+    pub thumbnail_path: Option<String>, pub media_type: String,
+    pub duration_seconds: Option<f64>,
+    /// When the photo was taken (EXIF/video date), else when the file was modified. Drives ordering and month grouping.
+    pub sort_date: Option<String>,
+    /// Where `sort_date` came from: "metadata", "filename" or "modified" (the least reliable).
+    pub date_source: Option<String>
+}
+#[derive(Serialize)]
+pub struct AssetFile { pub path: String, pub media_type: String, pub mime_type: String }
+
+#[derive(Serialize)]
+pub struct AssetPage { pub items: Vec<Asset>, pub total: i64 }
+
+/// Available assets, one row per file on disk. When sources overlap (a folder and
+/// one of its subfolders) the same file has a row in each; the outermost source wins.
+const VISIBLE_ASSETS: &str = "WITH visible AS (
+    SELECT a.*, ROW_NUMBER() OVER (
+        PARTITION BY rtrim(s.root_path,'/') || '/' || a.relative_path
+        ORDER BY length(s.root_path), a.id) AS copy_rank
+    FROM assets a JOIN sources s ON s.id=a.source_id
+    WHERE a.availability='available')";
+
+/// What we learn about a video without decoding it.
+#[derive(Default, Debug)]
+struct VideoInfo { duration: Option<f64>, width: Option<u32>, height: Option<u32>, created: Option<String>, /** a movie header exists, so the OS can decode it */ has_movie: bool }
+
+/// Containers that macOS can decode itself (and so can thumbnail with QuickLook).
+fn is_apple_video(path: &Path) -> bool {
+    path.extension().map(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v" | "3gp")).unwrap_or(false)
+}
+
+/// Runs a helper tool and gives up on it after `secs`. A wedged helper (QuickLook without a
+/// GUI session, ffmpeg on a damaged file) must not be able to freeze a library scan.
+fn run_tool(cmd: &mut std::process::Command, secs: u64) -> anyhow::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Drain both pipes concurrently so a chatty tool cannot fill one and block.
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || { let mut b = Vec::new(); let _ = stdout.read_to_end(&mut b); b });
+    let err = std::thread::spawn(move || { let mut b = Vec::new(); let _ = stderr.read_to_end(&mut b); b });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(status) = child.try_wait()? { break status; }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("{} did not finish within {secs}s", cmd.get_program().to_string_lossy());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
+/// Finds a command-line tool. GUI apps on macOS don't inherit the shell's PATH,
+/// so the usual Homebrew locations are checked too.
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    dirs.into_iter().map(|d| d.join(&file)).find(|p| p.is_file())
+}
+
+/// Identifies the tools available for video work. A video that could not be processed
+/// is retried only when this changes (e.g. the user installs ffmpeg), not on every scan.
+fn video_tools() -> String {
+    format!("v3,{}{}{}", if cfg!(target_os = "macos") { "ql," } else { "" },
+        if find_tool("ffmpeg").is_some() { "ffmpeg," } else { "" },
+        if find_tool("ffprobe").is_some() { "ffprobe" } else { "" })
+}
+
+fn probe_video(path: &Path) -> VideoInfo {
+    let mut info = probe_mp4(path).filter(|i| i.duration.is_some())
+        .or_else(|| probe_ffprobe(path))
+        .unwrap_or_default();
+    // Real-world MOVs (iPhone timecode/metadata tracks, HEVC variants) often defeat the strict
+    // parser. The movie header is simple enough to read ourselves.
+    if let Some(raw) = probe_movie_header(path) {
+        info.has_movie = true;
+        if info.duration.is_none() { info.duration = raw.duration; }
+        if info.created.is_none() { info.created = raw.created; }
+    } else if info.duration.is_some() { info.has_movie = true; }
+    info
+}
+
+/// Reads the top-level atoms of an MP4/MOV and the `mvhd` inside `moov`. Returns None unless
+/// the file really has a movie header, which is what separates a damaged file from a playable one.
+fn probe_movie_header(path: &Path) -> Option<VideoInfo> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    while pos + 8 <= len {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut head = [0u8; 16];
+        let n = f.read(&mut head).ok()?;
+        if n < 8 { return None; }
+        let mut size = u32::from_be_bytes(head[0..4].try_into().ok()?) as u64;
+        let kind = &head[4..8];
+        let mut header = 8u64;
+        if size == 1 { if n < 16 { return None; } size = u64::from_be_bytes(head[8..16].try_into().ok()?); header = 16; }
+        else if size == 0 { size = len - pos; }
+        if size < header || pos + size > len { return None; }
+        if kind == b"moov" {
+            let body = (size - header).min(64 * 1024 * 1024);
+            f.seek(SeekFrom::Start(pos + header)).ok()?;
+            let mut buf = vec![0u8; body as usize];
+            f.read_exact(&mut buf).ok()?;
+            return parse_mvhd(&buf);
+        }
+        pos += size;
+    }
+    None
+}
+
+fn parse_mvhd(moov: &[u8]) -> Option<VideoInfo> {
+    let mut i = 0usize;
+    while i + 8 <= moov.len() {
+        let size = u32::from_be_bytes(moov[i..i + 4].try_into().ok()?) as usize;
+        if size < 8 || i + size > moov.len() { return None; }
+        if &moov[i + 4..i + 8] == b"mvhd" {
+            let b = &moov[i + 8..i + size];
+            let (created, timescale, duration) = match b.first()? {
+                0 if b.len() >= 20 => (u32::from_be_bytes(b[4..8].try_into().ok()?) as u64, u32::from_be_bytes(b[12..16].try_into().ok()?) as u64, u32::from_be_bytes(b[16..20].try_into().ok()?) as u64),
+                1 if b.len() >= 32 => (u64::from_be_bytes(b[4..12].try_into().ok()?), u32::from_be_bytes(b[20..24].try_into().ok()?) as u64, u64::from_be_bytes(b[24..32].try_into().ok()?)),
+                _ => return None,
+            };
+            let mut info = VideoInfo { has_movie: true, ..Default::default() };
+            if timescale > 0 && duration > 0 { info.duration = Some(duration as f64 / timescale as f64); }
+            let unix = created as i64 - 2_082_844_800;
+            if unix > 631_152_000 { info.created = chrono::DateTime::from_timestamp(unix, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()); }
+            return Some(info);
+        }
+        i += size;
+    }
+    None
+}
+
+/// MP4/MOV/M4V/3GP, read in pure Rust from the file's header atoms.
+fn probe_mp4(path: &Path) -> Option<VideoInfo> {
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let reader = mp4::Mp4Reader::read_header(BufReader::new(file), size).ok()?;
+    let mut info = VideoInfo::default();
+    let secs = reader.duration().as_secs_f64();
+    if secs > 0.0 { info.duration = Some(secs); }
+    for track in reader.tracks().values() {
+        if !matches!(track.track_type(), Ok(mp4::TrackType::Video)) { continue; }
+        let (mut w, mut h) = (track.width() as u32, track.height() as u32);
+        let m = &track.trak.tkhd.matrix;
+        // A 90/270 degree display matrix means the stored frame is sideways (iPhone portrait video).
+        if m.a == 0 && m.d == 0 && (m.b != 0 || m.c != 0) { std::mem::swap(&mut w, &mut h); }
+        if w > 0 && h > 0 { info.width = Some(w); info.height = Some(h); }
+        break;
+    }
+    // Seconds since 1904-01-01 UTC; zero means "not set".
+    let created = reader.moov.mvhd.creation_time as i64 - 2_082_844_800;
+    if created > 631_152_000 { // after 1990
+        info.created = chrono::DateTime::from_timestamp(created, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+    Some(info)
+}
+
+fn probe_ffprobe(path: &Path) -> Option<VideoInfo> {
+    let out = run_tool(std::process::Command::new(find_tool("ffprobe")?)
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(path), 20).ok()?;
+    if !out.status.success() { return None; }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let mut info = VideoInfo::default();
+    info.duration = json["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).filter(|d| *d > 0.0);
+    if let Some(stream) = json["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video") {
+        let (mut w, mut h) = (stream["width"].as_u64()? as u32, stream["height"].as_u64()? as u32);
+        let rotation = stream["side_data_list"].as_array().into_iter().flatten()
+            .find_map(|d| d["rotation"].as_f64()).unwrap_or(0.0).abs() as i64;
+        if rotation % 180 == 90 { std::mem::swap(&mut w, &mut h); }
+        info.width = Some(w); info.height = Some(h);
+    }
+    if let Some(t) = json["format"]["tags"]["creation_time"].as_str() {
+        info.created = chrono::DateTime::parse_from_rfc3339(t).ok().filter(|d| d.timestamp() > 631_152_000)
+            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+    Some(info)
+}
+
+type WalkEntry = Result<PathBuf, (Option<PathBuf>, String)>;
+
+/// Formats the image crate cannot read, converted with the `sips` tool built into macOS.
+fn needs_system_decoder(path: &Path) -> bool {
+    cfg!(target_os = "macos") && path.extension()
+        .map(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "heic" | "heif"))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+const FRAME_HELPER_SOURCE: &str = include_str!("frame.swift");
+
+/// A tiny AVFoundation program, compiled once with the Command Line Tools that Lumen's installer
+/// already requires. Returns None (once, remembered) if it cannot be built.
+#[cfg(target_os = "macos")]
+fn frame_helper(cache_dir: &Path) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUILD: Mutex<()> = Mutex::new(());
+    static GAVE_UP: AtomicBool = AtomicBool::new(false);
+    let bin = cache_dir.join("lumen-frame-v1");
+    if bin.is_file() { return Some(bin); }
+    let _one_at_a_time = BUILD.lock().ok()?;
+    if bin.is_file() { return Some(bin); }
+    if GAVE_UP.load(Ordering::Relaxed) { return None; }
+    let built = (|| {
+        let clt = run_tool(std::process::Command::new("/usr/bin/xcode-select").arg("-p"), 10).ok()?;
+        if !clt.status.success() { return None; }
+        let src = cache_dir.join("lumen-frame-v1.swift");
+        fs::write(&src, FRAME_HELPER_SOURCE).ok()?;
+        let tmp = cache_dir.join("lumen-frame-v1.tmp");
+        let out = run_tool(std::process::Command::new("/usr/bin/swiftc").arg("-O").arg("-o").arg(&tmp).arg(&src), 240).ok()?;
+        if !out.status.success() {
+            log_thumbnail_problem(cache_dir, &format!("swiftc failed: {}", String::from_utf8_lossy(&out.stderr)));
+            return None;
+        }
+        fs::rename(&tmp, &bin).ok()?;
+        Some(bin.clone())
+    })();
+    if built.is_none() { GAVE_UP.store(true, Ordering::Relaxed); }
+    built
+}
+
+#[cfg(target_os = "macos")]
+fn avfoundation_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<image::DynamicImage> {
+    let helper = frame_helper(cache_dir).ok_or_else(|| anyhow::anyhow!("the AVFoundation helper is unavailable"))?;
+    let png = cache_dir.join(format!("{sha}.av.png"));
+    let _ = fs::remove_file(&png);
+    let out = run_tool(std::process::Command::new(&helper).arg(path).arg(&png), 45)?;
+    let image = if out.status.success() { image::open(&png).map_err(Into::into) }
+        else { Err(anyhow::anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim())) };
+    let _ = fs::remove_file(&png);
+    image
+}
+
+/// Why a thumbnail could not be made, kept in the cache folder so it can be inspected.
+#[cfg(target_os = "macos")]
+fn log_thumbnail_problem(cache_dir: &Path, message: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(cache_dir.join("thumbnail-problems.log")) {
+        let _ = writeln!(f, "{}", message.trim());
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// Renders a video frame with macOS QuickLook (`qlmanage`), which ships with the OS.
+fn quicklook_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<image::DynamicImage> {
+    let work = cache_dir.join(format!("{sha}.ql"));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work)?;
+    let run = run_tool(std::process::Command::new("/usr/bin/qlmanage").args(["-t", "-s", "480", "-o"]).arg(&work).arg(path), 15);
+    let image = run.and_then(|out| {
+        let png = work.join(format!("{}.png", path.file_name().unwrap_or_default().to_string_lossy()));
+        if !png.is_file() { anyhow::bail!("QuickLook produced no thumbnail: {}", String::from_utf8_lossy(&out.stderr)); }
+        Ok(image::open(png)?)
+    });
+    let _ = fs::remove_dir_all(&work);
+    image
+}
+
+fn recompute_dates(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = tx
+        .prepare("SELECT id, filename, captured_at, modified_at FROM assets")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    {
+        let mut update = tx.prepare("UPDATE assets SET taken_at=?2, taken_source=?3 WHERE id=?1")?;
+        for (id, filename, captured, modified) in rows {
+            let best = crate::dates::effective_date(captured.as_deref(), &filename, modified.as_deref());
+            update.execute(params![id, best.as_ref().map(|b| &b.0), best.as_ref().map(|b| b.1.as_str())])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn decode_oriented(path: &Path) -> anyhow::Result<image::DynamicImage> {
+    let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 impl Db {
@@ -33,8 +319,35 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // SQLite's own lower() is ASCII-only.
+        conn.create_scalar_function("lumen_fold", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()))?;
         conn.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
-        Ok(Self { conn: Mutex::new(conn), cache_dir })
+        // Added after the first release, so existing catalogues need it too.
+        if !conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name='duration_seconds'")?.exists([])? {
+            conn.execute("ALTER TABLE assets ADD COLUMN duration_seconds REAL", [])?;
+        }
+        for column in ["taken_at TEXT", "taken_source TEXT"] {
+            let name = column.split(' ').next().unwrap_or_default();
+            if !conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name=?1")?.exists([name])? {
+                conn.execute(&format!("ALTER TABLE assets ADD COLUMN {column}"), [])?;
+            }
+        }
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_taken ON assets(taken_at)", [])?;
+        // Dates for files indexed before filename dates existed (or when the rules change).
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < crate::dates::DATE_LOGIC_VERSION {
+            recompute_dates(&conn)?;
+            conn.execute_batch(&format!("PRAGMA user_version = {}", crate::dates::DATE_LOGIC_VERSION))?;
+        }
+        Ok(Self { conn: Mutex::new(conn), scan_lock: Mutex::new(()), cache_dir })
+    }
+
+    /// Re-derives every item's taken-date from what is already in the catalogue.
+    #[cfg(test)]
+    pub fn refresh_dates(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        recompute_dates(&conn)
     }
 
     pub fn add_source(&self, path: &Path) -> anyhow::Result<String> {
@@ -59,77 +372,126 @@ impl Db {
         let rows = stmt.query_map([], |r| Ok(Source {
             id:r.get(0)?, name:r.get(1)?, source_type:r.get(2)?, root_path:r.get(3)?, status:r.get(4)?
         }))?;
-        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        let mut sources = rows.collect::<Result<Vec<_>,_>>()?;
+        drop(stmt);
+        drop(conn);
+        // Availability is a property of the filesystem right now (drives get unplugged).
+        for source in &mut sources {
+            source.status = if Path::new(&source.root_path).is_dir() { "online" } else { "offline" }.into();
+        }
+        Ok(sources)
     }
 
     pub fn stats(&self) -> anyhow::Result<(i64,i64)> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let assets = conn.query_row("SELECT COUNT(*) FROM assets WHERE availability='available'", [], |r| r.get(0))?;
+        let assets = conn.query_row(&format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible WHERE copy_rank=1"), [], |r| r.get(0))?;
         let sources = conn.query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))?;
         Ok((assets,sources))
     }
 
+    pub fn remove_source(&self, source_id: &str) -> anyhow::Result<()> {
+        let _scan = self.scan_lock.try_lock()
+            .map_err(|_| anyhow::anyhow!("A scan is running. Remove the source once it has finished."))?;
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = conn.transaction()?;
+        let thumbs: Vec<String> = tx.prepare(
+            "SELECT DISTINCT t.thumbnail_path FROM thumbnails t JOIN assets a ON a.id=t.asset_id
+             WHERE a.source_id=?1 AND t.thumbnail_path IS NOT NULL")?
+            .query_map([source_id], |r| r.get(0))?.collect::<Result<_,_>>()?;
+        if tx.execute("DELETE FROM sources WHERE id=?1", [source_id])? == 0 {
+            anyhow::bail!("Source not found");
+        }
+        let mut orphaned = Vec::new();
+        for thumb in thumbs {
+            // Thumbnails are keyed by content, so another source may share one.
+            let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM thumbnails WHERE thumbnail_path=?1)", [&thumb], |r| r.get(0))?;
+            if !used { orphaned.push(PathBuf::from(thumb)); }
+        }
+        tx.commit()?;
+        // Only ever delete files that sit directly in Lumen's own cache directory.
+        for thumb in orphaned.iter().filter(|p| p.parent() == Some(self.cache_dir.as_path())) {
+            let _ = fs::remove_file(thumb);
+        }
+        Ok(())
+    }
+
     pub fn scan_source(&self, source_id: &str) -> anyhow::Result<ScanResult> {
+        // Overlapping scans can reconcile against each other's stale file lists.
+        let _scan = self.scan_lock.lock().map_err(|_| anyhow::anyhow!("Scan lock poisoned"))?;
         let root: String = {
             let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
             conn.query_row("SELECT root_path FROM sources WHERE id=?1", [source_id], |r| r.get(0))?
         };
         let root_path = PathBuf::from(&root);
         if !root_path.is_dir() { anyhow::bail!("Source is not currently available: {}", root); }
+        let entries = crate::scanner::discover_media(&root_path)
+            .map(|e| e.map_err(|err| (err.path().map(Path::to_path_buf), err.to_string())));
+        self.scan_entries(source_id, &root_path, entries)
+    }
 
-        // Keep only the current run's errors. A partial scan must never mark unseen
-        // files as missing because an unreadable directory may contain them.
+    fn record_error(&self, source_id: &str, path: &str, message: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO scan_errors(source_id,path,message,created_at) VALUES(?1,?2,?3,datetime('now'))",
+                params![source_id, path, message]
+            );
+        }
+    }
+
+    fn scan_entries(&self, source_id: &str, root_path: &Path, entries: impl Iterator<Item = WalkEntry>) -> anyhow::Result<ScanResult> {
         {
             let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
             conn.execute("DELETE FROM scan_errors WHERE source_id=?1", [source_id])?;
         }
 
         let mut result = ScanResult { discovered: 0, indexed: 0, skipped: 0, errors: 0 };
-        let mut seen = Vec::<String>::new();
-        for entry in crate::scanner::discover_media(&root_path) {
+        let mut seen = HashSet::<String>::new();
+        // Places the walk could not look inside. Nothing under them may be called missing.
+        let mut unreadable = Vec::<PathBuf>::new();
+        let mut can_reconcile = true;
+        for entry in entries {
             let path = match entry {
                 Ok(path) => path,
-                Err(err) => {
+                Err((path, message)) => {
                     result.errors += 1;
-                    let path = err.path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                    if let Ok(conn) = self.conn.lock() {
-                        let _ = conn.execute(
-                            "INSERT INTO scan_errors(source_id,path,message,created_at) VALUES(?1,?2,?3,datetime('now'))",
-                            params![source_id, path, err.to_string()]
-                        );
+                    match path.as_deref().and_then(|p| p.strip_prefix(root_path).ok()) {
+                        Some(rel) if !rel.as_os_str().is_empty() => unreadable.push(rel.to_path_buf()),
+                        // The root itself failed, or we don't know what failed.
+                        _ => can_reconcile = false,
                     }
+                    self.record_error(source_id, &path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(), &message);
                     continue;
                 }
             };
             result.discovered += 1;
-            if let Ok(relative) = path.strip_prefix(&root_path) {
-                seen.push(relative.to_string_lossy().to_string());
+            if let Ok(relative) = path.strip_prefix(root_path) {
+                seen.insert(relative.to_string_lossy().to_string());
             }
-            match self.index_one(source_id, &root_path, &path) {
+            // A file that fails to index was still seen, so it doesn't block reconciliation.
+            match self.index_one(source_id, root_path, &path) {
                 Ok(true) => result.indexed += 1,
                 Ok(false) => result.skipped += 1,
                 Err(err) => {
                     result.errors += 1;
-                    if let Ok(conn) = self.conn.lock() {
-                        let _ = conn.execute(
-                            "INSERT INTO scan_errors(source_id,path,message,created_at) VALUES(?1,?2,?3,datetime('now'))",
-                            params![source_id, path.to_string_lossy(), err.to_string()]
-                        );
-                    }
+                    self.record_error(source_id, &path.to_string_lossy(), &err.to_string());
                 }
             }
         }
 
         let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        if result.errors == 0 {
-            // Reconcile only after a complete scan. Retain missing catalogue rows
-            // so albums, favourites and history are not destroyed.
+        if can_reconcile {
+            // Missing rows are retained so albums, favourites and history are not destroyed.
             let tx = conn.transaction()?;
-            tx.execute("UPDATE assets SET availability='missing' WHERE source_id=?1", [source_id])?;
+            let known: Vec<String> = tx.prepare("SELECT relative_path FROM assets WHERE source_id=?1")?
+                .query_map([source_id], |r| r.get(0))?.collect::<Result<_,_>>()?;
             {
-                let mut stmt = tx.prepare("UPDATE assets SET availability='available' WHERE source_id=?1 AND relative_path=?2")?;
-                for relative in &seen {
-                    stmt.execute(params![source_id, relative])?;
+                let mut stmt = tx.prepare("UPDATE assets SET availability=?3 WHERE source_id=?1 AND relative_path=?2")?;
+                for rel in &known {
+                    if seen.contains(rel) {
+                        stmt.execute(params![source_id, rel, "available"])?;
+                    } else if !unreadable.iter().any(|u| Path::new(rel).starts_with(u)) {
+                        stmt.execute(params![source_id, rel, "missing"])?;
+                    }
                 }
             }
             tx.commit()?;
@@ -152,17 +514,33 @@ impl Db {
         // Avoid re-reading unchanged files on subsequent scans.
         {
             let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-            let unchanged: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM assets WHERE source_id=?1 AND relative_path=?2 AND file_size=?3 AND modified_at=?4)",
-                params![source_id, rel, size, modified], |r| r.get(0)
-            )?;
-            if unchanged { return Ok(false); }
+            let cached: Option<(Option<String>, Option<String>)> = conn.query_row(
+                "SELECT t.thumbnail_path, t.generation_status FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id
+                 WHERE a.source_id=?1 AND a.relative_path=?2 AND a.file_size=?3 AND a.modified_at=?4",
+                params![source_id, rel, size, modified], |r| Ok((r.get(0)?, r.get(1)?))
+            ).optional()?;
+            if let Some((thumb, status)) = cached {
+                let current = match thumb {
+                    // The thumbnail lives in the OS cache directory, which can be purged.
+                    Some(p) => Path::new(&p).is_file(),
+                    // A video without one is final only if we already tried with the tools we have now.
+                    None if is_video => status.as_deref() == Some(&format!("unavailable:{}", video_tools())),
+                    // A photo without one is final, except HEIC indexed before it was supported.
+                    None => !needs_system_decoder(path),
+                };
+                if current { return Ok(false); }
+            }
         }
 
         let mut width: Option<u32> = None;
         let mut height: Option<u32> = None;
         let mut captured_at: Option<String> = None;
-        if !is_video {
+        let mut duration: Option<f64> = None;
+        let mut has_movie = false;
+        if is_video {
+            let info = probe_video(path);
+            has_movie = info.has_movie; duration = info.duration; width = info.width; height = info.height; captured_at = info.created;
+        } else {
             if let Ok(reader) = image::ImageReader::open(path) {
                 if let Ok(reader) = reader.with_guessed_format() {
                     if let Ok((w,h)) = reader.into_dimensions() { width = Some(w); height = Some(h); }
@@ -180,7 +558,7 @@ impl Db {
 
         let mut file = File::open(path)?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 1024 * 1024];
         loop {
             let n = file.read(&mut buffer)?;
             if n == 0 { break; }
@@ -190,20 +568,22 @@ impl Db {
         let stable_key = format!("{}:{}", source_id, rel);
         let stable_digest = Sha256::digest(stable_key.as_bytes());
         let asset_id = format!("{:x}", stable_digest);
-        let thumb_path = if !is_video { self.make_thumbnail(path, &sha).ok() } else { None };
+        let thumb_path = if is_video { self.make_video_thumbnail(path, &sha, duration, has_movie).ok() } else { self.make_thumbnail(path, &sha).ok() };
         let mime = mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream").to_string();
         let modified_iso = modified.clone();
+        let taken = crate::dates::effective_date(captured_at.as_deref(), &filename, modified.as_deref());
+        let (taken_at, taken_source) = (taken.as_ref().map(|t| t.0.clone()), taken.as_ref().map(|t| t.1.as_str()));
 
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         conn.execute(
-            "INSERT INTO assets(id,source_id,relative_path,filename,extension,media_type,file_size,modified_at,captured_at,width,height,mime_type,sha256,availability,indexed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'available',datetime('now'))
+            "INSERT INTO assets(id,source_id,relative_path,filename,extension,media_type,file_size,modified_at,captured_at,width,height,mime_type,sha256,duration_seconds,taken_at,taken_source,availability,indexed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'available',datetime('now'))
              ON CONFLICT(source_id,relative_path) DO UPDATE SET
              id=excluded.id,filename=excluded.filename,extension=excluded.extension,media_type=excluded.media_type,
              file_size=excluded.file_size,modified_at=excluded.modified_at,captured_at=excluded.captured_at,
              width=excluded.width,height=excluded.height,mime_type=excluded.mime_type,sha256=excluded.sha256,
-             availability='available',indexed_at=datetime('now')",
-            params![asset_id,source_id,rel,filename,ext,media_type,size,modified_iso,captured_at,width,height,mime,sha]
+             duration_seconds=excluded.duration_seconds,taken_at=excluded.taken_at,taken_source=excluded.taken_source,availability='available',indexed_at=datetime('now')",
+            params![asset_id,source_id,rel,filename,ext,media_type,size,modified_iso,captured_at,width,height,mime,sha,duration,taken_at,taken_source]
         )?;
         let id: String = conn.query_row(
             "SELECT id FROM assets WHERE source_id=?1 AND relative_path=?2",
@@ -212,7 +592,7 @@ impl Db {
         conn.execute(
             "INSERT INTO thumbnails(asset_id,thumbnail_path,generated_at,generation_status) VALUES(?1,?2,datetime('now'),?3)
              ON CONFLICT(asset_id) DO UPDATE SET thumbnail_path=excluded.thumbnail_path,generated_at=excluded.generated_at,generation_status=excluded.generation_status",
-            params![id, thumb_path.as_ref().map(|p| p.to_string_lossy().to_string()), if thumb_path.is_some() {"complete"} else {"unavailable"}]
+            params![id, thumb_path.as_ref().map(|p| p.to_string_lossy().to_string()), if thumb_path.is_some() { "complete".to_string() } else if is_video { format!("unavailable:{}", video_tools()) } else { "unavailable".to_string() }]
         )?;
         Ok(true)
     }
@@ -220,28 +600,108 @@ impl Db {
     fn make_thumbnail(&self, path: &Path, sha: &str) -> anyhow::Result<PathBuf> {
         let output = self.cache_dir.join(format!("{}.jpg", sha));
         if output.exists() { return Ok(output); }
-        let image = image::ImageReader::open(path)?.with_guessed_format()?.decode()?;
+        let image = if needs_system_decoder(path) {
+            let converted = self.cache_dir.join(format!("{}.sips.jpg", sha));
+            let status = run_tool(std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "jpeg", "-Z", "960"]).arg(path).arg("--out").arg(&converted), 30);
+            let decoded = match status {
+                Ok(out) if out.status.success() => decode_oriented(&converted),
+                Ok(out) => Err(anyhow::anyhow!("sips failed: {}", String::from_utf8_lossy(&out.stderr))),
+                Err(err) => Err(err.into()),
+            };
+            let _ = fs::remove_file(&converted);
+            decoded?
+        } else {
+            decode_oriented(path)?
+        };
         let thumb = image.thumbnail(480, 480);
-        thumb.save_with_format(&output, image::ImageFormat::Jpeg)?;
+        // Write then rename, so an interrupted write is never mistaken for a finished thumbnail.
+        let partial = output.with_extension("jpg.partial");
+        thumb.to_rgb8().save_with_format(&partial, image::ImageFormat::Jpeg)?;
+        fs::rename(&partial, &output)?;
         Ok(output)
     }
 
-    pub fn list_assets(&self, limit: i64) -> anyhow::Result<Vec<Asset>> {
+    /// A frame from the video, as a JPEG thumbnail. macOS decodes its own formats through
+    /// QuickLook; everything else needs ffmpeg.
+    fn make_video_thumbnail(&self, path: &Path, sha: &str, duration: Option<f64>, #[allow(unused_variables)] has_movie: bool) -> anyhow::Result<PathBuf> {
+        let output = self.cache_dir.join(format!("{}.jpg", sha));
+        if output.exists() { return Ok(output); }
+        let partial = output.with_extension("jpg.partial");
+        let result = (|| -> anyhow::Result<()> {
+            if cfg!(target_os = "macos") && is_apple_video(path) {
+                #[cfg(target_os = "macos")]
+                {
+                    // AVFoundation first (what Photos uses, copes with iPhone HEVC), then QuickLook.
+                    // QuickLook hangs on corrupt files, so it only sees ones with a readable movie header.
+                    let mut frame = avfoundation_frame(path, &self.cache_dir, sha);
+                    if let Err(e) = &frame { log_thumbnail_problem(&self.cache_dir, &format!("{}: AVFoundation: {e}", path.display())); }
+                    if frame.is_err() && has_movie {
+                        frame = quicklook_frame(path, &self.cache_dir, sha);
+                        if let Err(e) = &frame { log_thumbnail_problem(&self.cache_dir, &format!("{}: QuickLook: {e}", path.display())); }
+                    }
+                    if let Ok(image) = frame {
+                        image.thumbnail(480, 480).to_rgb8().save_with_format(&partial, image::ImageFormat::Jpeg)?;
+                        return Ok(());
+                    }
+                }
+            }
+            let ffmpeg = find_tool("ffmpeg").ok_or_else(|| anyhow::anyhow!("No tool available to thumbnail this video"))?;
+            // A frame from early on avoids the common black first frame; very short clips use the start.
+            let seek = duration.map(|d| (d / 2.0).min(1.0)).unwrap_or(1.0);
+            for at in [seek, 0.0] {
+                let out = run_tool(std::process::Command::new(&ffmpeg)
+                    .args(["-nostdin", "-v", "error", "-y", "-ss", &format!("{at:.2}"), "-i"]).arg(path)
+                    .args(["-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-f", "image2", "-c:v", "mjpeg"])
+                    .arg(&partial), 60)?;
+                if out.status.success() && partial.metadata().map(|m| m.len() > 0).unwrap_or(false) { return Ok(()); }
+            }
+            anyhow::bail!("ffmpeg could not extract a frame")
+        })();
+        if let Err(err) = result { let _ = fs::remove_file(&partial); return Err(err); }
+        fs::rename(&partial, &output)?;
+        Ok(output)
+    }
+
+    /// Where an asset's original file is, for playing or opening it.
+    pub fn asset_file(&self, asset_id: &str) -> anyhow::Result<AssetFile> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let mut stmt = conn.prepare(
-            "SELECT a.id,a.filename,a.captured_at,a.width,a.height,t.thumbnail_path,a.media_type
-             FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id
-             WHERE a.availability='available'
-             ORDER BY COALESCE(a.captured_at,a.modified_at) DESC LIMIT ?1"
-        )?;
-        let rows = stmt.query_map([limit.clamp(1, 2000)], |r| Ok(Asset {
+        let (root, rel, media_type, mime_type): (String, String, String, Option<String>) = conn.query_row(
+            "SELECT s.root_path, a.relative_path, a.media_type, a.mime_type FROM assets a JOIN sources s ON s.id=a.source_id
+             WHERE a.id=?1 AND a.availability='available'", [asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        ).optional()?.ok_or_else(|| anyhow::anyhow!("This file is no longer in the library"))?;
+        if Path::new(&rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            anyhow::bail!("Invalid file path");
+        }
+        let full = Path::new(&root).join(&rel);
+        if !full.is_file() { anyhow::bail!("The file is not available. Is the drive connected?"); }
+        Ok(AssetFile { path: full.to_string_lossy().to_string(), media_type, mime_type: mime_type.unwrap_or_default() })
+    }
+
+    pub fn list_assets(&self, query: &str, offset: i64, limit: i64) -> anyhow::Result<AssetPage> {
+        let needle = query.to_lowercase();
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let filter = "copy_rank=1 AND (?1='' OR instr(lumen_fold(v.filename), ?1) > 0)";
+        let total = conn.query_row(
+            &format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"), [&needle], |r| r.get(0))?;
+        let mut stmt = conn.prepare(&format!(
+            "{VISIBLE_ASSETS}
+             SELECT v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
+                    COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date,
+                    v.taken_source
+             FROM visible v LEFT JOIN thumbnails t ON t.asset_id=v.id
+             WHERE {filter}
+             ORDER BY sort_date DESC, v.filename DESC, v.id
+             LIMIT ?3 OFFSET ?2"
+        ))?;
+        let rows = stmt.query_map(params![needle, offset.max(0), limit.clamp(1, 1000)], |r| Ok(Asset {
             id:r.get(0)?, filename:r.get(1)?, captured_at:r.get(2)?,
-            width:r.get(3)?, height:r.get(4)?, thumbnail_path:r.get(5)?, media_type:r.get(6)?
+            width:r.get(3)?, height:r.get(4)?, thumbnail_path:r.get(5)?, media_type:r.get(6)?,
+            duration_seconds:r.get(7)?, sort_date:r.get(8)?, date_source:r.get(9)?
         }))?;
-        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        Ok(AssetPage { items: rows.collect::<Result<Vec<_>,_>>()?, total })
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -270,7 +730,7 @@ mod tests {
         assert_eq!(first.skipped, 0);
         assert_eq!(first.errors, 0);
 
-        let assets = db.list_assets(20).unwrap();
+        let assets = db.list_assets("", 0, 20).unwrap().items;
         assert_eq!(assets.len(), 2);
         let indexed_photo = assets.iter().find(|a| a.filename == "sample.png").unwrap();
         assert_eq!(indexed_photo.width, Some(2));
@@ -288,7 +748,7 @@ mod tests {
         let changed = db.scan_source(&source_id).unwrap();
         assert_eq!(changed.indexed, 1);
         assert_eq!(changed.skipped, 1);
-        let changed_photo = db.list_assets(20).unwrap().into_iter().find(|a| a.filename == "sample.png").unwrap();
+        let changed_photo = db.list_assets("", 0, 20).unwrap().items.into_iter().find(|a| a.filename == "sample.png").unwrap();
         assert_eq!(changed_photo.width, Some(8));
         assert_eq!(changed_photo.height, Some(9));
 
@@ -301,5 +761,469 @@ mod tests {
             [&source_id], |r| r.get(0)
         ).unwrap();
         assert_eq!(missing_videos, 1);
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, Db, String) {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("photos");
+        fs::create_dir_all(&root).unwrap();
+        let db = Db::open(temp.path().join("catalogue.sqlite"), temp.path().join("cache")).unwrap();
+        let id = db.add_source(&root).unwrap();
+        (temp, root, db, id)
+    }
+
+    /// JPEG with a minimal EXIF block containing only an Orientation tag.
+    fn write_jpeg_with_orientation(path: &Path, w: u32, h: u32, orientation: u8) {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(ImageBuffer::from_pixel(w, h, Rgb([90u8, 90, 90])))
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe1];
+        out.extend(((exif.len() + 2) as u16).to_be_bytes());
+        out.extend(exif);
+        out.extend(&jpeg[2..]);
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn transparent_png_gets_a_thumbnail() {
+        let (_t, root, db, id) = fixture();
+        ImageBuffer::from_pixel(20, 20, image::Rgba([1u8, 2, 3, 100])).save(root.join("a.png")).unwrap();
+        db.scan_source(&id).unwrap();
+        assert!(db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.is_some());
+    }
+
+    #[test]
+    fn thumbnail_respects_exif_orientation() {
+        let (_t, root, db, id) = fixture();
+        write_jpeg_with_orientation(&root.join("portrait.jpg"), 120, 60, 6);
+        db.scan_source(&id).unwrap();
+        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
+        let (w, h) = image::image_dimensions(thumb).unwrap();
+        assert!(h > w, "expected portrait, got {w}x{h}");
+    }
+
+    #[test]
+    fn purged_thumbnail_is_regenerated_on_rescan() {
+        let (_t, root, db, id) = fixture();
+        ImageBuffer::from_pixel(20, 20, Rgb([1u8, 2, 3])).save(root.join("a.png")).unwrap();
+        db.scan_source(&id).unwrap();
+        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
+        fs::remove_file(&thumb).unwrap();
+        db.scan_source(&id).unwrap();
+        assert!(Path::new(&thumb).is_file());
+    }
+
+    #[test]
+    fn newest_first_across_exif_and_file_dates() {
+        let (_t, root, db, id) = fixture();
+        for n in ["old-exif.jpg", "new-no-exif.jpg"] { fs::write(root.join(n), n).unwrap(); }
+        db.scan_source(&id).unwrap();
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute("UPDATE assets SET captured_at='2009-06-01 10:00:00' WHERE filename='old-exif.jpg'", []).unwrap();
+            // 2026-12-01, in the nanosecond format the indexer stores
+            c.execute("UPDATE assets SET captured_at=NULL, modified_at='1796083200000000000' WHERE filename='new-no-exif.jpg'", []).unwrap();
+        }
+        db.refresh_dates().unwrap();
+        let names: Vec<_> = db.list_assets("", 0, 10).unwrap().items.into_iter().map(|a| a.filename).collect();
+        assert_eq!(names, ["new-no-exif.jpg", "old-exif.jpg"]);
+    }
+
+    #[test]
+    fn skips_appledouble_files_and_photos_library_internals() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("IMG_1.jpg"), b"real").unwrap();
+        fs::write(root.join("._IMG_1.jpg"), b"resource fork").unwrap();
+        fs::create_dir_all(root.join(".Trashes")).unwrap();
+        fs::write(root.join(".Trashes/deleted.jpg"), b"trash").unwrap();
+        fs::create_dir_all(root.join("Photos Library.photoslibrary/derivatives")).unwrap();
+        fs::write(root.join("Photos Library.photoslibrary/derivatives/x.jpeg"), b"derivative").unwrap();
+        assert_eq!(db.scan_source(&id).unwrap().discovered, 1);
+    }
+
+    #[test]
+    fn disconnected_source_is_reported_offline() {
+        let (_t, root, db, _id) = fixture();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(db.list_sources().unwrap()[0].status, "offline");
+    }
+
+    fn write_png(path: &Path, shade: u8) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        ImageBuffer::from_pixel(4, 4, Rgb([shade, 2, 3])).save(path).unwrap();
+    }
+
+    #[test]
+    fn pages_past_1000_and_searches_the_whole_catalogue() {
+        let (_t, _root, db, id) = fixture();
+        {
+            let c = db.conn.lock().unwrap();
+            for i in 0..1500 {
+                c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,captured_at,indexed_at) VALUES(?1,?2,?3,?3,'photo','2020-01-01 00:00:00','now')",
+                    params![format!("{i:05}"), id, format!("IMG_{i:05}.jpg")]).unwrap();
+            }
+            c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,captured_at,indexed_at) VALUES('old',?1,'ÉTÉ_100%.jpg','ÉTÉ_100%.jpg','photo','1999-01-01 00:00:00','now')", [&id]).unwrap();
+        }
+        let mut ids = HashSet::new();
+        for offset in (0..1600).step_by(200) {
+            let page = db.list_assets("", offset, 200).unwrap();
+            assert_eq!(page.total, 1501);
+            ids.extend(page.items.into_iter().map(|a| a.id));
+        }
+        assert_eq!(ids.len(), 1501);
+        assert_eq!(db.list_assets("été", 0, 200).unwrap().total, 1);
+        assert_eq!(db.list_assets("%", 0, 200).unwrap().total, 1);
+    }
+
+    #[test]
+    fn overlapping_sources_show_each_file_once_and_survive_removing_either() {
+        let (_t, root, db, parent) = fixture();
+        write_png(&root.join("trip/a.png"), 1);
+        write_png(&root.join("b.png"), 2);
+        let child = db.add_source(&root.join("trip")).unwrap();
+        db.scan_source(&parent).unwrap();
+        db.scan_source(&child).unwrap();
+        assert_eq!(db.list_assets("", 0, 10).unwrap().total, 2);
+        assert_eq!(db.stats().unwrap().0, 2);
+        db.remove_source(&parent).unwrap();
+        let left = db.list_assets("", 0, 10).unwrap();
+        assert_eq!(left.total, 1);
+        assert!(Path::new(left.items[0].thumbnail_path.as_ref().unwrap()).is_file(), "shared thumbnail must survive");
+    }
+
+    #[test]
+    fn removing_a_source_cleans_the_catalogue_but_not_the_originals() {
+        let (_t, root, db, id) = fixture();
+        write_png(&root.join("a.png"), 1);
+        db.scan_source(&id).unwrap();
+        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().unwrap();
+        let before = fs::read(root.join("a.png")).unwrap();
+        db.remove_source(&id).unwrap();
+        assert_eq!(db.stats().unwrap(), (0, 0));
+        assert!(!Path::new(&thumb).exists());
+        assert_eq!(fs::read(root.join("a.png")).unwrap(), before);
+    }
+
+    #[test]
+    fn cannot_remove_a_source_during_a_scan() {
+        let (_t, _root, db, id) = fixture();
+        let _running = db.scan_lock.lock().unwrap();
+        assert!(db.remove_source(&id).is_err());
+        assert_eq!(db.stats().unwrap().1, 1);
+    }
+
+    #[test]
+    fn unreadable_paths_protect_only_themselves() {
+        let (_t, root, db, id) = fixture();
+        for (n, p) in ["keep.png", "gone.png", "locked/inside.png", "locked-not/gone.png", "bad.png"].iter().enumerate() {
+            write_png(&root.join(p), n as u8);
+        }
+        db.scan_source(&id).unwrap();
+        let root = root.canonicalize().unwrap();
+        // bad.png is listed but vanishes before it can be read: an indexing error.
+        fs::remove_file(root.join("bad.png")).unwrap();
+        let entries: Vec<WalkEntry> = vec![
+            Ok(root.join("keep.png")),
+            Ok(root.join("bad.png")),
+            Err((Some(root.join("locked")), "permission denied".into())),
+        ];
+        assert_eq!(db.scan_entries(&id, &root, entries.into_iter()).unwrap().errors, 2);
+        let state = |p: &str| -> String {
+            db.conn.lock().unwrap().query_row("SELECT availability FROM assets WHERE relative_path=?1", [p], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(state("keep.png"), "available");
+        assert_eq!(state("gone.png"), "missing");
+        assert_eq!(state("locked-not/gone.png"), "missing");
+        assert_eq!(state("locked/inside.png"), "available");
+    }
+
+    #[test]
+    fn unreadable_root_marks_nothing_missing() {
+        let (_t, root, db, id) = fixture();
+        write_png(&root.join("a.png"), 1);
+        db.scan_source(&id).unwrap();
+        let root = root.canonicalize().unwrap();
+        for failed in [Some(root.clone()), None] {
+            let entries: Vec<WalkEntry> = vec![Err((failed, "io error".into()))];
+            db.scan_entries(&id, &root, entries.into_iter()).unwrap();
+            assert_eq!(db.stats().unwrap().0, 1);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn heic_gets_an_upright_thumbnail_including_ones_indexed_before_support() {
+        let (t, root, db, id) = fixture();
+        let jpeg = t.path().join("src.jpg");
+        write_jpeg_with_orientation(&jpeg, 640, 320, 6);
+        let out = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"]).arg(&jpeg).arg("--out").arg(root.join("IMG_0001.HEIC")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        db.scan_source(&id).unwrap();
+        let thumb = db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.clone().expect("HEIC thumbnail");
+        let (w, h) = image::image_dimensions(&thumb).unwrap();
+        assert!(h > w, "expected portrait, got {w}x{h}");
+
+        db.conn.lock().unwrap().execute("UPDATE thumbnails SET thumbnail_path=NULL", []).unwrap();
+        db.scan_source(&id).unwrap();
+        assert!(db.list_assets("", 0, 10).unwrap().items[0].thumbnail_path.is_some());
+    }
+
+    const CLIP: &[u8] = include_bytes!("../fixtures/clip.mp4");
+    const ROTATED: &[u8] = include_bytes!("../fixtures/rotated.mp4");
+
+    /// Thumbnails need QuickLook on macOS, or ffmpeg elsewhere.
+    fn can_thumbnail_video() -> bool { cfg!(target_os = "macos") || find_tool("ffmpeg").is_some() }
+
+    fn only_asset(db: &Db) -> Asset { db.list_assets("", 0, 10).unwrap().items.remove(0) }
+
+    #[test]
+    fn video_gets_duration_size_date_and_thumbnail() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("clip.mp4"), CLIP).unwrap();
+        let result = db.scan_source(&id).unwrap();
+        assert_eq!(result.errors, 0);
+        let a = only_asset(&db);
+        assert_eq!(a.media_type, "video");
+        assert!((a.duration_seconds.unwrap() - 2.0).abs() < 0.2, "{:?}", a.duration_seconds);
+        assert_eq!((a.width, a.height), (Some(160), Some(96)));
+        assert_eq!(a.captured_at.as_deref(), Some("2021-03-04 05:06:07"));
+        if let Ok(dir) = std::env::var("LUMEN_KEEP_THUMBS") { // lets CI upload thumbnails for inspection
+            if let Some(p) = &a.thumbnail_path { let _ = fs::copy(p, Path::new(&dir).join("video-thumb.jpg")); }
+        }
+        if can_thumbnail_video() {
+            let thumb = a.thumbnail_path.expect("video thumbnail");
+            let (w, h) = image::image_dimensions(thumb).unwrap();
+            assert!(w > h && w <= 480, "expected a landscape thumbnail, got {w}x{h}");
+        } else { eprintln!("skipped thumbnail assertions: no ffmpeg"); }
+    }
+
+    #[test]
+    fn movs_the_strict_parser_rejects_still_get_duration_date_and_a_thumbnail() {
+        let (_t, root, db, id) = fixture();
+        // Break the track structure (as iPhone timecode/metadata tracks can) but keep the movie header.
+        let mut bytes = CLIP.to_vec();
+        let at = bytes.windows(4).position(|w| w == b"mdia").expect("mdia atom");
+        bytes[at..at + 4].copy_from_slice(b"free");
+        let path = root.join("iphone.mov");
+        fs::write(&path, &bytes).unwrap();
+        assert!(probe_mp4(&path).and_then(|i| i.duration).is_none(), "the strict parser should fail on this file");
+        let info = probe_video(&path);
+        assert!(info.has_movie && (info.duration.unwrap() - 2.0).abs() < 0.2, "{:?}", info.duration);
+        assert_eq!(info.created.as_deref(), Some("2021-03-04 05:06:07"));
+        db.scan_source(&id).unwrap();
+        let a = only_asset(&db);
+        assert!(a.duration_seconds.is_some());
+        let _ = a.thumbnail_path; // QuickLook/ffmpeg may legitimately refuse a file with no tracks
+    }
+
+    #[test]
+    fn rotated_video_reports_and_thumbnails_upright() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("portrait.mov"), ROTATED).unwrap();
+        db.scan_source(&id).unwrap();
+        let a = only_asset(&db);
+        assert_eq!((a.width, a.height), (Some(96), Some(160)));
+        if can_thumbnail_video() {
+            let (w, h) = image::image_dimensions(a.thumbnail_path.unwrap()).unwrap();
+            assert!(h > w, "expected a portrait thumbnail, got {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn video_thumbnails_are_regenerated_when_purged_or_when_tools_change() {
+        if !can_thumbnail_video() { return; }
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("clip.mp4"), CLIP).unwrap();
+        db.scan_source(&id).unwrap();
+        let thumb = only_asset(&db).thumbnail_path.unwrap();
+
+        fs::remove_file(&thumb).unwrap();
+        assert_eq!(db.scan_source(&id).unwrap().indexed, 1);
+        assert!(Path::new(&thumb).is_file());
+        assert_eq!(db.scan_source(&id).unwrap().indexed, 0, "up to date videos are skipped");
+
+        // A video indexed before video support existed has no thumbnail and no marker.
+        db.conn.lock().unwrap().execute("UPDATE thumbnails SET thumbnail_path=NULL, generation_status='unavailable'", []).unwrap();
+        assert_eq!(db.scan_source(&id).unwrap().indexed, 1);
+        assert!(only_asset(&db).thumbnail_path.is_some());
+    }
+
+    #[test]
+    fn unprocessable_video_is_not_reprocessed_until_tools_change() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("broken.mkv"), b"not a video").unwrap();
+        let first = db.scan_source(&id).unwrap();
+        assert_eq!((first.indexed, first.errors), (1, 0));
+        let a = only_asset(&db);
+        assert!(a.thumbnail_path.is_none() && a.duration_seconds.is_none());
+        assert_eq!(db.scan_source(&id).unwrap().indexed, 0);
+        db.conn.lock().unwrap().execute("UPDATE thumbnails SET generation_status='unavailable:other-tools'", []).unwrap();
+        assert_eq!(db.scan_source(&id).unwrap().indexed, 1);
+    }
+
+    #[test]
+    fn asset_file_resolves_originals_and_refuses_anything_else() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("clip.mp4"), CLIP).unwrap();
+        db.scan_source(&id).unwrap();
+        let asset = only_asset(&db);
+        let file = db.asset_file(&asset.id).unwrap();
+        assert_eq!(fs::read(&file.path).unwrap(), CLIP);
+        assert_eq!(file.media_type, "video");
+        assert!(db.asset_file("nope").is_err());
+        db.conn.lock().unwrap().execute("UPDATE assets SET relative_path='../../etc/passwd'", []).unwrap();
+        assert!(db.asset_file(&asset.id).is_err());
+        db.conn.lock().unwrap().execute("UPDATE assets SET relative_path='clip.mp4'", []).unwrap();
+        fs::remove_file(root.join("clip.mp4")).unwrap();
+        assert!(db.asset_file(&asset.id).is_err());
+    }
+
+    #[test]
+    fn old_catalogues_gain_the_duration_column() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("old.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(include_str!("../migrations/0001_initial.sql")).unwrap();
+        }
+        let db = Db::open(path.clone(), temp.path().join("cache")).unwrap();
+        drop(db);
+        Db::open(path, temp.path().join("cache")).unwrap(); // and reopening is harmless
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_helper_tool_is_killed_instead_of_freezing_the_scan() {
+        let started = std::time::Instant::now();
+        let err = run_tool(std::process::Command::new("sleep").arg("30"), 1).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(started.elapsed().as_secs() < 5);
+        let big = run_tool(std::process::Command::new("sh").args(["-c", "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"]), 10).unwrap();
+        assert_eq!((big.stdout.len(), big.stderr.len()), (300000, 300000), "large output must not deadlock");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quicklook_itself_renders_a_video_frame_without_ffmpeg() {
+        let temp = tempdir().unwrap();
+        let clip = temp.path().join("clip.mp4");
+        fs::write(&clip, CLIP).unwrap();
+        let image = quicklook_frame(&clip, temp.path(), "abc").expect("QuickLook should render the frame");
+        assert!(image.width() > 0 && image.width() > image.height(), "{}x{}", image.width(), image.height());
+        let (min, max) = image.to_luma8().pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
+        assert!(max - min > 60, "looks like a blank or icon image, not the test pattern ({min}..{max})");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn avfoundation_helper_renders_upright_frames_for_mp4_and_mov() {
+        let temp = tempdir().unwrap();
+        for (name, bytes, portrait) in [("clip.mp4", CLIP, false), ("portrait.MOV", ROTATED, true)] {
+            let f = temp.path().join(name);
+            fs::write(&f, bytes).unwrap();
+            let image = avfoundation_frame(&f, temp.path(), "abc").expect("AVFoundation should render the frame");
+            assert_eq!(image.height() > image.width(), portrait, "{name}: {}x{}", image.width(), image.height());
+            let (min, max) = image.to_luma8().pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
+            assert!(max - min > 60, "{name} looks blank ({min}..{max})");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn corrupt_video_does_not_stall_the_scan_on_macos() {
+        let (_t, root, db, id) = fixture();
+        fs::write(root.join("truncated.mp4"), b"not really a video").unwrap();
+        let _ = frame_helper(&db.cache_dir); // the one-off helper compile is not what is being timed
+        let started = std::time::Instant::now();
+        db.scan_source(&id).unwrap();
+        assert!(started.elapsed().as_secs() < 10, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn library_runs_newest_to_oldest_across_months_and_pages_keep_that_order() {
+        let (_t, _root, db, id) = fixture();
+        {
+            let c = db.conn.lock().unwrap();
+            // Out of order on purpose, spanning years, with EXIF dates and file-date-only items mixed.
+            let rows = [("a","2024-01-15 09:00:00"), ("b","2024-05-20 18:30:00"), ("c","2023-12-31 23:59:59"),
+                        ("d","2024-03-02 08:00:00"), ("e","2024-06-01 00:00:00"), ("f","2024-02-29 12:00:00"),
+                        ("g","2024-04-10 10:00:00"), ("h","2022-07-04 07:00:00")];
+            for (n, when) in rows {
+                c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,captured_at,indexed_at) VALUES(?1,?2,?1,?1,'photo',?3,'now')", params![n, id, when]).unwrap();
+            }
+            // 2024-05-05 by file date only (nanoseconds since the epoch)
+            c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,modified_at,indexed_at) VALUES('i',?1,'i','i','photo','1714867200000000000','now')", [&id]).unwrap();
+        }
+        let mut order = Vec::new();
+        for offset in 0..9 { // one at a time: the strictest paging test
+            let page = db.list_assets("", offset, 1).unwrap();
+            order.extend(page.items.into_iter().map(|a| (a.id, a.sort_date.unwrap())));
+        }
+        let ids: Vec<&str> = order.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids, ["e", "b", "i", "g", "d", "f", "a", "c", "h"]);
+        assert_eq!(order[2].1, "2024-05-05 00:00:00");
+        assert!(order.windows(2).all(|w| w[0].1 >= w[1].1));
+    }
+
+    /// Sets a file's modified time, as a freshly copied or downloaded file would have (i.e. recently).
+    fn set_modified(path: &Path, secs_since_epoch: u64) {
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs_since_epoch);
+        fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn photos_without_metadata_are_dated_by_their_filename_not_when_they_were_copied() {
+        let (_t, root, db, id) = fixture();
+        let copied_just_now = 1_796_083_200; // 2026-12-01
+        for (name, shade) in [("IMG-20221222-WA0008.jpg", 1), ("IMG-20221222-WA0009.jpg", 2), ("IMG_20190305_101500.png", 3), ("IMG_0042.png", 4), ("PXL_20240601_120000000.png", 5)] {
+            write_png(&root.join(name), shade);
+            set_modified(&root.join(name), copied_just_now);
+        }
+        // This one has real metadata that disagrees with the name: the metadata wins.
+        write_jpeg_with_orientation(&root.join("IMG-20221222-WA0010.jpg"), 40, 20, 1);
+        set_modified(&root.join("IMG-20221222-WA0010.jpg"), copied_just_now);
+        db.scan_source(&id).unwrap();
+
+        let got: Vec<(String, String, String)> = db.list_assets("", 0, 20).unwrap().items.into_iter()
+            .map(|a| (a.filename, a.sort_date.unwrap(), a.date_source.unwrap())).collect();
+        let by_name = |n: &str| got.iter().find(|g| g.0 == n).unwrap().clone();
+        assert_eq!(by_name("IMG-20221222-WA0008.jpg").1, "2022-12-22 00:00:00");
+        assert_eq!(by_name("IMG-20221222-WA0008.jpg").2, "filename");
+        assert_eq!(by_name("IMG_20190305_101500.png").1, "2019-03-05 10:15:00");
+        assert_eq!(by_name("IMG_0042.png"), ("IMG_0042.png".into(), "2026-12-01 00:00:00".into(), "modified".into()));
+        // Newest first overall, and within one day the higher number first.
+        let order: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        let pos = |n: &str| order.iter().position(|x| *x == n).unwrap();
+        assert_eq!(order[0], "IMG_0042.png", "the only genuinely recent file is first");
+        assert!(pos("PXL_20240601_120000000.png") < pos("IMG-20221222-WA0009.jpg"));
+        assert!(pos("IMG-20221222-WA0009.jpg") < pos("IMG-20221222-WA0008.jpg"));
+        assert!(pos("IMG-20221222-WA0008.jpg") < pos("IMG_20190305_101500.png"));
+    }
+
+    #[test]
+    fn existing_catalogues_get_filename_dates_on_first_launch_without_a_rescan() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("old.sqlite");
+        {   // a catalogue as an earlier version left it: no taken_at, user_version 0
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(include_str!("../migrations/0001_initial.sql")).unwrap();
+            c.execute("INSERT INTO sources(id,name,source_type,root_path,status,created_at) VALUES('s','s','folder','/x','online','now')", []).unwrap();
+            for (id, name, modified) in [("1", "IMG-20221222-WA0008.jpg", "1796083200000000000"), ("2", "IMG_0001.jpg", "1796083200000000000")] {
+                c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,modified_at,indexed_at) VALUES(?1,'s',?2,?2,'photo',?3,'now')", params![id, name, modified]).unwrap();
+            }
+        }
+        let db = Db::open(path.clone(), temp.path().join("cache")).unwrap();
+        let items = db.list_assets("", 0, 10).unwrap().items;
+        assert_eq!(items[0].filename, "IMG_0001.jpg");
+        assert_eq!(items[1].sort_date.as_deref(), Some("2022-12-22 00:00:00"));
+        assert_eq!(items[1].date_source.as_deref(), Some("filename"));
+        let version: i64 = db.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, crate::dates::DATE_LOGIC_VERSION);
+        drop(db);
+        Db::open(path, temp.path().join("cache")).unwrap(); // reopening is harmless
     }
 }

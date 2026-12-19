@@ -1,5 +1,17 @@
 # Lumen
 
+<p align="center"><img src="branding/lumen-icon.png" alt="Lumen" width="120"/></p>
+
+## Try it on your Mac
+
+One command downloads, builds, installs to `~/Applications` and launches Lumen. It installs Node.js (Homebrew) and Rust (rustup) first if you don't have them, and the first build takes several minutes:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ghaggai/LUMEN/fix/followups/scripts/try-lumen.sh | bash
+```
+
+Run it again any time to update. The script is `scripts/try-lumen.sh`; read it first if you like. The logo source is in `branding/`.
+
 Lumen is a local-first macOS photo catalogue designed to unify images from Apple Photos and ordinary folders without moving or duplicating original files.
 
 ## Product principles
@@ -20,13 +32,16 @@ Implemented in the starter:
 - Recursive folder indexing that does not follow symbolic links.
 - Basic file metadata, dimensions where supported, EXIF capture time, and SHA-256 fingerprinting.
 - Thumbnail generation for still-image formats supported by the current Rust image features.
-- A basic gallery and source-folder selection workflow.
+- Gallery with grid and list views, infinite scroll and filename search (⌘K).
+- Adding, rescanning and removing source folders.
+- HEIC/HEIF thumbnails on macOS, using the built-in `sips` tool.
+- Video thumbnails, durations and in-app playback. MP4/MOV/M4V play in Lumen; other formats (MKV, AVI) open in your default player. Thumbnails use macOS QuickLook, or `ffmpeg` if installed (needed on other platforms and for MKV/AVI).
 
 Not yet implemented or fully validated:
 - Apple Photos / PhotoKit integration.
 - macOS security-scoped bookmarks and reliable removable-volume handling.
 - Background indexing, progress reporting, and cancellation.
-- HEIC and broad RAW support, video thumbnails and playback.
+- Broad RAW support, video thumbnails and playback.
 - Face recognition, people grouping, places, memories, duplicate review, and editing.
 - Full build and runtime validation on macOS.
 
