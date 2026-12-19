@@ -1,4 +1,5 @@
 mod catalogue;
+mod dates;
 mod media;
 mod scanner;
 

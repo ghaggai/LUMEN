@@ -28,7 +28,9 @@ pub struct Asset {
     pub thumbnail_path: Option<String>, pub media_type: String,
     pub duration_seconds: Option<f64>,
     /// When the photo was taken (EXIF/video date), else when the file was modified. Drives ordering and month grouping.
-    pub sort_date: Option<String>
+    pub sort_date: Option<String>,
+    /// Where `sort_date` came from: "metadata", "filename" or "modified" (the least reliable).
+    pub date_source: Option<String>
 }
 #[derive(Serialize)]
 pub struct AssetFile { pub path: String, pub media_type: String, pub mime_type: String }
@@ -168,6 +170,23 @@ fn quicklook_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<i
     image
 }
 
+fn recompute_dates(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = tx
+        .prepare("SELECT id, filename, captured_at, modified_at FROM assets")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    {
+        let mut update = tx.prepare("UPDATE assets SET taken_at=?2, taken_source=?3 WHERE id=?1")?;
+        for (id, filename, captured, modified) in rows {
+            let best = crate::dates::effective_date(captured.as_deref(), &filename, modified.as_deref());
+            update.execute(params![id, best.as_ref().map(|b| &b.0), best.as_ref().map(|b| b.1.as_str())])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn decode_oriented(path: &Path) -> anyhow::Result<image::DynamicImage> {
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -191,7 +210,27 @@ impl Db {
         if !conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name='duration_seconds'")?.exists([])? {
             conn.execute("ALTER TABLE assets ADD COLUMN duration_seconds REAL", [])?;
         }
+        for column in ["taken_at TEXT", "taken_source TEXT"] {
+            let name = column.split(' ').next().unwrap_or_default();
+            if !conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name=?1")?.exists([name])? {
+                conn.execute(&format!("ALTER TABLE assets ADD COLUMN {column}"), [])?;
+            }
+        }
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_taken ON assets(taken_at)", [])?;
+        // Dates for files indexed before filename dates existed (or when the rules change).
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < crate::dates::DATE_LOGIC_VERSION {
+            recompute_dates(&conn)?;
+            conn.execute_batch(&format!("PRAGMA user_version = {}", crate::dates::DATE_LOGIC_VERSION))?;
+        }
         Ok(Self { conn: Mutex::new(conn), scan_lock: Mutex::new(()), cache_dir })
+    }
+
+    /// Re-derives every item's taken-date from what is already in the catalogue.
+    #[cfg(test)]
+    pub fn refresh_dates(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        recompute_dates(&conn)
     }
 
     pub fn add_source(&self, path: &Path) -> anyhow::Result<String> {
@@ -414,17 +453,19 @@ impl Db {
         let thumb_path = if is_video { self.make_video_thumbnail(path, &sha, duration).ok() } else { self.make_thumbnail(path, &sha).ok() };
         let mime = mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream").to_string();
         let modified_iso = modified.clone();
+        let taken = crate::dates::effective_date(captured_at.as_deref(), &filename, modified.as_deref());
+        let (taken_at, taken_source) = (taken.as_ref().map(|t| t.0.clone()), taken.as_ref().map(|t| t.1.as_str()));
 
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         conn.execute(
-            "INSERT INTO assets(id,source_id,relative_path,filename,extension,media_type,file_size,modified_at,captured_at,width,height,mime_type,sha256,duration_seconds,availability,indexed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'available',datetime('now'))
+            "INSERT INTO assets(id,source_id,relative_path,filename,extension,media_type,file_size,modified_at,captured_at,width,height,mime_type,sha256,duration_seconds,taken_at,taken_source,availability,indexed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'available',datetime('now'))
              ON CONFLICT(source_id,relative_path) DO UPDATE SET
              id=excluded.id,filename=excluded.filename,extension=excluded.extension,media_type=excluded.media_type,
              file_size=excluded.file_size,modified_at=excluded.modified_at,captured_at=excluded.captured_at,
              width=excluded.width,height=excluded.height,mime_type=excluded.mime_type,sha256=excluded.sha256,
-             duration_seconds=excluded.duration_seconds,availability='available',indexed_at=datetime('now')",
-            params![asset_id,source_id,rel,filename,ext,media_type,size,modified_iso,captured_at,width,height,mime,sha,duration]
+             duration_seconds=excluded.duration_seconds,taken_at=excluded.taken_at,taken_source=excluded.taken_source,availability='available',indexed_at=datetime('now')",
+            params![asset_id,source_id,rel,filename,ext,media_type,size,modified_iso,captured_at,width,height,mime,sha,duration,taken_at,taken_source]
         )?;
         let id: String = conn.query_row(
             "SELECT id FROM assets WHERE source_id=?1 AND relative_path=?2",
@@ -522,16 +563,17 @@ impl Db {
         let mut stmt = conn.prepare(&format!(
             "{VISIBLE_ASSETS}
              SELECT v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
-                    COALESCE(v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date
+                    COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date,
+                    v.taken_source
              FROM visible v LEFT JOIN thumbnails t ON t.asset_id=v.id
              WHERE {filter}
-             ORDER BY sort_date DESC, v.id
+             ORDER BY sort_date DESC, v.filename DESC, v.id
              LIMIT ?3 OFFSET ?2"
         ))?;
         let rows = stmt.query_map(params![needle, offset.max(0), limit.clamp(1, 1000)], |r| Ok(Asset {
             id:r.get(0)?, filename:r.get(1)?, captured_at:r.get(2)?,
             width:r.get(3)?, height:r.get(4)?, thumbnail_path:r.get(5)?, media_type:r.get(6)?,
-            duration_seconds:r.get(7)?, sort_date:r.get(8)?
+            duration_seconds:r.get(7)?, sort_date:r.get(8)?, date_source:r.get(9)?
         }))?;
         Ok(AssetPage { items: rows.collect::<Result<Vec<_>,_>>()?, total })
     }
@@ -661,6 +703,7 @@ mod tests {
             // 2026-12-01, in the nanosecond format the indexer stores
             c.execute("UPDATE assets SET captured_at=NULL, modified_at='1796083200000000000' WHERE filename='new-no-exif.jpg'", []).unwrap();
         }
+        db.refresh_dates().unwrap();
         let names: Vec<_> = db.list_assets("", 0, 10).unwrap().items.into_iter().map(|a| a.filename).collect();
         assert_eq!(names, ["new-no-exif.jpg", "old-exif.jpg"]);
     }
@@ -966,5 +1009,63 @@ mod tests {
         assert_eq!(ids, ["e", "b", "i", "g", "d", "f", "a", "c", "h"]);
         assert_eq!(order[2].1, "2024-05-05 00:00:00");
         assert!(order.windows(2).all(|w| w[0].1 >= w[1].1));
+    }
+
+    /// Sets a file's modified time, as a freshly copied or downloaded file would have (i.e. recently).
+    fn set_modified(path: &Path, secs_since_epoch: u64) {
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs_since_epoch);
+        fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn photos_without_metadata_are_dated_by_their_filename_not_when_they_were_copied() {
+        let (_t, root, db, id) = fixture();
+        let copied_just_now = 1_796_083_200; // 2026-12-01
+        for (name, shade) in [("IMG-20221222-WA0008.jpg", 1), ("IMG-20221222-WA0009.jpg", 2), ("IMG_20190305_101500.png", 3), ("IMG_0042.png", 4), ("PXL_20240601_120000000.png", 5)] {
+            write_png(&root.join(name), shade);
+            set_modified(&root.join(name), copied_just_now);
+        }
+        // This one has real metadata that disagrees with the name: the metadata wins.
+        write_jpeg_with_orientation(&root.join("IMG-20221222-WA0010.jpg"), 40, 20, 1);
+        set_modified(&root.join("IMG-20221222-WA0010.jpg"), copied_just_now);
+        db.scan_source(&id).unwrap();
+
+        let got: Vec<(String, String, String)> = db.list_assets("", 0, 20).unwrap().items.into_iter()
+            .map(|a| (a.filename, a.sort_date.unwrap(), a.date_source.unwrap())).collect();
+        let by_name = |n: &str| got.iter().find(|g| g.0 == n).unwrap().clone();
+        assert_eq!(by_name("IMG-20221222-WA0008.jpg").1, "2022-12-22 00:00:00");
+        assert_eq!(by_name("IMG-20221222-WA0008.jpg").2, "filename");
+        assert_eq!(by_name("IMG_20190305_101500.png").1, "2019-03-05 10:15:00");
+        assert_eq!(by_name("IMG_0042.png"), ("IMG_0042.png".into(), "2026-12-01 00:00:00".into(), "modified".into()));
+        // Newest first overall, and within one day the higher number first.
+        let order: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        let pos = |n: &str| order.iter().position(|x| *x == n).unwrap();
+        assert_eq!(order[0], "IMG_0042.png", "the only genuinely recent file is first");
+        assert!(pos("PXL_20240601_120000000.png") < pos("IMG-20221222-WA0009.jpg"));
+        assert!(pos("IMG-20221222-WA0009.jpg") < pos("IMG-20221222-WA0008.jpg"));
+        assert!(pos("IMG-20221222-WA0008.jpg") < pos("IMG_20190305_101500.png"));
+    }
+
+    #[test]
+    fn existing_catalogues_get_filename_dates_on_first_launch_without_a_rescan() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("old.sqlite");
+        {   // a catalogue as an earlier version left it: no taken_at, user_version 0
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(include_str!("../migrations/0001_initial.sql")).unwrap();
+            c.execute("INSERT INTO sources(id,name,source_type,root_path,status,created_at) VALUES('s','s','folder','/x','online','now')", []).unwrap();
+            for (id, name, modified) in [("1", "IMG-20221222-WA0008.jpg", "1796083200000000000"), ("2", "IMG_0001.jpg", "1796083200000000000")] {
+                c.execute("INSERT INTO assets(id,source_id,relative_path,filename,media_type,modified_at,indexed_at) VALUES(?1,'s',?2,?2,'photo',?3,'now')", params![id, name, modified]).unwrap();
+            }
+        }
+        let db = Db::open(path.clone(), temp.path().join("cache")).unwrap();
+        let items = db.list_assets("", 0, 10).unwrap().items;
+        assert_eq!(items[0].filename, "IMG_0001.jpg");
+        assert_eq!(items[1].sort_date.as_deref(), Some("2022-12-22 00:00:00"));
+        assert_eq!(items[1].date_source.as_deref(), Some("filename"));
+        let version: i64 = db.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, crate::dates::DATE_LOGIC_VERSION);
+        drop(db);
+        Db::open(path, temp.path().join("cache")).unwrap(); // reopening is harmless
     }
 }
