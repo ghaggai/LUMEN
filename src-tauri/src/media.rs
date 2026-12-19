@@ -124,7 +124,7 @@ mod tests {
         let db = Arc::new(Db::open(temp.path().join("c.sqlite"), temp.path().join("cache")).unwrap());
         let source = db.add_source(&root).unwrap();
         db.scan_source(&source).unwrap();
-        let id = db.list_assets("", 0, 5).unwrap().items.remove(0).id;
+        let id = db.list_assets("", "all", 0, 5).unwrap().items.remove(0).id;
         (temp, MediaServer::start(db).unwrap(), id)
     }
 

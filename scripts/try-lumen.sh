@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Downloads, builds, installs and launches Lumen on macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/ghaggai/LUMEN/fix/followups/scripts/try-lumen.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ghaggai/LUMEN/main/scripts/try-lumen.sh | bash
 #
 # What it does:
 #   1. Checks for Xcode command line tools, Node.js and Rust (installs Node via Homebrew
@@ -13,7 +13,7 @@
 # Node/Rust toolchains is touched, and your photos are never modified.
 #
 # Settings (environment variables):
-#   LUMEN_REF=<branch>    which branch to build            (default: fix/followups)
+#   LUMEN_REF=<branch>    which branch to build            (default: main)
 #   LUMEN_DIR=<folder>    where the source goes            (default: ~/Lumen)
 #   LUMEN_NO_LAUNCH=1     build and install, don't open it
 #   LUMEN_SKIP_FETCH=1    build LUMEN_DIR as it is, don't touch git
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/ghaggai/LUMEN.git"
-REF="${LUMEN_REF:-fix/followups}"
+REF="${LUMEN_REF:-main}"
 DIR="${LUMEN_DIR:-$HOME/Lumen}"
 
 say()  { printf '\n\033[1;33m==> %s\033[0m\n' "$*"; }
