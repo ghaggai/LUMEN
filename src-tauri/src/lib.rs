@@ -1,7 +1,9 @@
 mod catalogue;
 mod dates;
+mod photo_meta;
 mod media;
 mod scanner;
+mod watcher;
 
 use std::sync::Arc;
 use serde::Serialize;
@@ -25,10 +27,12 @@ fn get_library_stats(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<Stat
     Ok(Stats { assets, sources })
 }
 #[tauri::command]
-fn add_folder_source(path: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<String, String> {
+fn add_folder_source(path: String, state: tauri::State<'_, Arc<catalogue::Db>>, watch: tauri::State<'_, Arc<watcher::LibraryWatcher>>) -> Result<String, String> {
     let p = std::path::PathBuf::from(&path);
     if !p.is_dir() { return Err("Selected location is not an accessible directory".into()); }
-    state.add_source(&p).map_err(|e| e.to_string())
+    let id = state.add_source(&p).map_err(|e| e.to_string())?;
+    watch.resync();
+    Ok(id)
 }
 #[tauri::command]
 async fn scan_source(source_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<catalogue::ScanResult, String> {
@@ -64,9 +68,10 @@ fn open_asset_externally(asset_id: String, state: tauri::State<'_, Arc<catalogue
     cmd.arg(&file.path).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn remove_source(source_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> {
+async fn remove_source(source_id: String, state: tauri::State<'_, Arc<catalogue::Db>>, watch: tauri::State<'_, Arc<watcher::LibraryWatcher>>) -> Result<(), String> {
     let db = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || db.remove_source(&source_id))
+    let watch = Arc::clone(watch.inner());
+    tauri::async_runtime::spawn_blocking(move || { db.remove_source(&source_id)?; watch.resync(); Ok::<(), anyhow::Error>(()) })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -91,7 +96,17 @@ db_command!(delete_album(album_id: String) -> (), |db: &catalogue::Db, i: String
 db_command!(add_to_album(album_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, a: String, ids: Vec<String>| db.add_to_album(&a, &ids));
 db_command!(remove_from_album(album_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, a: String, ids: Vec<String>| db.remove_from_album(&a, &ids));
 db_command!(asset_details(asset_id: String) -> catalogue::AssetDetails, |db: &catalogue::Db, i: String| db.asset_details(&i));
+db_command!(timeline_buckets(query: String, scope: String) -> Vec<catalogue::Bucket>, |db: &catalogue::Db, q: String, s: String| db.timeline_buckets(&q, &s));
+db_command!(on_this_day(month_day: String, year: i32) -> Vec<catalogue::MemoryGroup>, |db: &catalogue::Db, m: String, y: i32| db.on_this_day(&m, y));
 db_command!(list_duplicates() -> Vec<catalogue::DuplicateGroup>, |db: &catalogue::Db| db.list_duplicates());
+
+#[tauri::command]
+fn open_location(latitude: f64, longitude: f64) -> Result<(), String> {
+    if !(latitude.abs() <= 90.0 && longitude.abs() <= 180.0) { return Err("Invalid coordinates".into()); }
+    let url = format!("https://www.openstreetmap.org/?mlat={latitude:.6}&mlon={longitude:.6}#map=15/{latitude:.6}/{longitude:.6}");
+    let program = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
+    std::process::Command::new(program).arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
 
 #[tauri::command]
 fn reveal_asset(asset_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> {
@@ -113,12 +128,13 @@ pub fn run() {
             let db = catalogue::Db::open(dir.join("lumen.sqlite"), cache)?;
             let db = Arc::new(db);
             app.manage(media::MediaServer::start(Arc::clone(&db))?);
+            app.manage(watcher::LibraryWatcher::start(app.handle().clone(), Arc::clone(&db)));
             app.manage(db);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally,
-            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, reveal_asset
+            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, timeline_buckets, on_this_day, reveal_asset, open_location
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");

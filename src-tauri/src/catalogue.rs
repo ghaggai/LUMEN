@@ -39,8 +39,14 @@ pub struct AssetDetails {
     pub id: String, pub filename: String, pub folder: String, pub source: String, pub path: String,
     pub media_type: String, pub file_size: Option<i64>, pub width: Option<u32>, pub height: Option<u32>,
     pub duration_seconds: Option<f64>, pub date: Option<String>, pub date_source: Option<String>,
-    pub favorite: bool, pub albums: Vec<String>
+    pub favorite: bool, pub albums: Vec<String>,
+    pub camera: Option<String>, pub lens: Option<String>, pub exposure: Option<String>,
+    pub latitude: Option<f64>, pub longitude: Option<f64>
 }
+#[derive(Serialize)]
+pub struct Bucket { pub month: String, pub count: i64 }
+#[derive(Serialize)]
+pub struct MemoryGroup { pub year: i32, pub total: i64, pub items: Vec<Asset> }
 #[derive(Serialize)]
 pub struct DuplicateGroup { pub sha256: String, pub items: Vec<Asset> }
 #[derive(Serialize)]
@@ -540,15 +546,25 @@ impl Db {
                     // A photo without one is final, except HEIC indexed before it was supported.
                     None => !needs_system_decoder(path),
                 };
-                if current { return Ok(false); }
+                if current {
+                    // Catalogues made before camera/GPS details existed get them filled in without re-reading the whole file.
+                    if !is_video {
+                        let id: String = conn.query_row("SELECT id FROM assets WHERE source_id=?1 AND relative_path=?2", params![source_id, rel], |r| r.get(0))?;
+                        if !conn.prepare("SELECT 1 FROM asset_metadata WHERE asset_id=?1")?.exists([&id])? {
+                            store_photo_meta(&conn, &id, &crate::photo_meta::read(path))?;
+                        }
+                    }
+                    return Ok(false);
+                }
             }
         }
 
         let mut width: Option<u32> = None;
         let mut height: Option<u32> = None;
-        let mut captured_at: Option<String> = None;
+        let captured_at: Option<String>;
         let mut duration: Option<f64> = None;
         let mut has_movie = false;
+        let mut photo_meta: Option<crate::photo_meta::PhotoMeta> = None;
         if is_video {
             let info = probe_video(path);
             has_movie = info.has_movie; duration = info.duration; width = info.width; height = info.height; captured_at = info.created;
@@ -558,14 +574,9 @@ impl Db {
                     if let Ok((w,h)) = reader.into_dimensions() { width = Some(w); height = Some(h); }
                 }
             }
-            if let Ok(file) = File::open(path) {
-                if let Ok(exif) = exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
-                    if let Some(field) = exif.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY) {
-                        let value = field.display_value().to_string();
-                        if !value.is_empty() { captured_at = Some(value); }
-                    }
-                }
-            }
+            let m = crate::photo_meta::read(path);
+            captured_at = m.captured.clone();
+            photo_meta = Some(m);
         }
 
         let mut file = File::open(path)?;
@@ -601,6 +612,7 @@ impl Db {
             "SELECT id FROM assets WHERE source_id=?1 AND relative_path=?2",
             params![source_id, rel], |r| r.get(0)
         )?;
+        if let Some(m) = &photo_meta { store_photo_meta(&conn, &id, m)?; }
         conn.execute(
             "INSERT INTO thumbnails(asset_id,thumbnail_path,generated_at,generation_status) VALUES(?1,?2,datetime('now'),?3)
              ON CONFLICT(asset_id) DO UPDATE SET thumbnail_path=excluded.thumbnail_path,generated_at=excluded.generated_at,generation_status=excluded.generation_status",
@@ -692,16 +704,14 @@ impl Db {
 
     /// `scope` is "all", "favorites" or "album:<id>".
     pub fn list_assets(&self, query: &str, scope: &str, offset: i64, limit: i64) -> anyhow::Result<AssetPage> {
-        let needle = query.to_lowercase();
+        let terms = parse_search(query);
         let favorites = (scope == "favorites") as i64;
         let album = scope.strip_prefix("album:").unwrap_or("").to_string();
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let filter = "copy_rank=1 AND (:q='' OR instr(lumen_fold(v.filename), :q) > 0)
-            AND (:fav=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id))
-            AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))";
+        let filter = filter_sql();
         let total = conn.query_row(
             &format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"),
-            rusqlite::named_params! {":q": needle, ":fav": favorites, ":album": album}, |r| r.get(0))?;
+            rusqlite::named_params! {":q": terms.text, ":y": terms.year, ":mo": terms.month, ":fav": favorites, ":album": album}, |r| r.get(0))?;
         let mut stmt = conn.prepare(&format!(
             "{VISIBLE_ASSETS}
              SELECT {ASSET_COLUMNS}
@@ -711,7 +721,7 @@ impl Db {
              LIMIT :lim OFFSET :off"
         ))?;
         let rows = stmt.query_map(
-            rusqlite::named_params! {":q": needle, ":fav": favorites, ":album": album, ":lim": limit.clamp(1, 1000), ":off": offset.max(0)},
+            rusqlite::named_params! {":q": terms.text, ":y": terms.year, ":mo": terms.month, ":fav": favorites, ":album": album, ":lim": limit.clamp(1, 1000), ":off": offset.max(0)},
             asset_from_row)?;
         Ok(AssetPage { items: rows.collect::<Result<Vec<_>,_>>()?, total })
     }
@@ -803,11 +813,57 @@ impl Db {
                 Ok(AssetDetails { id: r.get(0)?, filename: r.get(1)?, folder, source: r.get(3)?,
                     path: Path::new(&root).join(&rel).to_string_lossy().to_string(), media_type: r.get(5)?, file_size: r.get(6)?,
                     width: r.get(7)?, height: r.get(8)?, duration_seconds: r.get(9)?, date: r.get(10)?, date_source: r.get(11)?,
-                    favorite: r.get(12)?, albums: vec![] })
+                    favorite: r.get(12)?, albums: vec![], camera: None, lens: None, exposure: None, latitude: None, longitude: None })
             }).optional()?.ok_or_else(|| anyhow::anyhow!("This file is no longer in the library"))?;
+        if let Some((make, model, lens, iso, aperture, shutter, focal, lat, lon)) = conn.query_row(
+            "SELECT camera_make,camera_model,lens_model,iso,aperture,shutter_speed,focal_length,latitude,longitude FROM asset_metadata WHERE asset_id=?1", [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<f64>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<f64>>(6)?, r.get::<_, Option<f64>>(7)?, r.get::<_, Option<f64>>(8)?))).optional()? {
+            d.camera = match (make, model) {
+                (Some(mk), Some(md)) => Some(if md.to_lowercase().starts_with(&mk.to_lowercase()) { md } else { format!("{mk} {md}") }),
+                (None, Some(m)) | (Some(m), None) => Some(m), _ => None };
+            d.lens = lens;
+            let parts: Vec<String> = [focal.map(|f| format!("{f:.0} mm")), aperture.map(|a| format!("ƒ/{a:.1}")), shutter, iso.map(|i| format!("ISO {i}"))].into_iter().flatten().collect();
+            if !parts.is_empty() { d.exposure = Some(parts.join("  ·  ")); }
+            d.latitude = lat; d.longitude = lon;
+        }
         let mut stmt = conn.prepare("SELECT al.name FROM album_assets x JOIN albums al ON al.id=x.album_id WHERE x.asset_id=?1 ORDER BY al.name COLLATE NOCASE")?;
         d.albums = stmt.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>,_>>()?;
         Ok(d)
+    }
+
+    /// Photos per month for the current view, newest first. Drives the date scrubber.
+    pub fn timeline_buckets(&self, query: &str, scope: &str) -> anyhow::Result<Vec<Bucket>> {
+        let terms = parse_search(query);
+        let favorites = (scope == "favorites") as i64;
+        let album = scope.strip_prefix("album:").unwrap_or("").to_string();
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!("{VISIBLE_ASSETS}
+            SELECT COALESCE(substr({SORT_DATE},1,7),'') AS month, COUNT(*) FROM visible v WHERE {} GROUP BY month ORDER BY month DESC", filter_sql()))?;
+        let rows = stmt.query_map(rusqlite::named_params! {":q": terms.text, ":y": terms.year, ":mo": terms.month, ":fav": favorites, ":album": album},
+            |r| Ok(Bucket { month: r.get(0)?, count: r.get(1)? }))?;
+        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+    }
+
+    /// Photos taken on this calendar day (`MM-DD`) in earlier years. File dates are ignored: they would invent memories.
+    pub fn on_this_day(&self, month_day: &str, this_year: i32) -> anyhow::Result<Vec<MemoryGroup>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!("{VISIBLE_ASSETS}
+            SELECT {ASSET_COLUMNS}, CAST(substr({SORT_DATE},1,4) AS INTEGER) AS yr
+            FROM visible v LEFT JOIN thumbnails t ON t.asset_id=v.id
+            WHERE v.copy_rank=1 AND COALESCE(v.taken_source,'metadata')<>'modified'
+              AND substr({SORT_DATE},6,5)=?1 AND CAST(substr({SORT_DATE},1,4) AS INTEGER) BETWEEN 1900 AND ?2
+            ORDER BY yr DESC, sort_date DESC, v.id"))?;
+        let rows = stmt.query_map(params![month_day, this_year - 1], |r| Ok((r.get::<_, i32>(11)?, asset_from_row(r)?)))?;
+        let mut groups: Vec<MemoryGroup> = Vec::new();
+        for row in rows {
+            let (year, asset) = row?;
+            match groups.last_mut() {
+                Some(g) if g.year == year => { g.total += 1; if g.items.len() < 60 { g.items.push(asset); } }
+                _ => groups.push(MemoryGroup { year, total: 1, items: vec![asset] }),
+            }
+        }
+        Ok(groups)
     }
 
     /// Files whose contents are byte-for-byte identical, newest group first. Review only: nothing is deleted.
@@ -829,6 +885,53 @@ impl Db {
         groups.sort_by(|a, b| b.items.len().cmp(&a.items.len()));
         Ok(groups)
     }
+}
+
+fn store_photo_meta(conn: &Connection, id: &str, m: &crate::photo_meta::PhotoMeta) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO asset_metadata(asset_id,camera_make,camera_model,lens_model,iso,aperture,shutter_speed,focal_length,latitude,longitude)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(asset_id) DO UPDATE SET camera_make=excluded.camera_make,camera_model=excluded.camera_model,lens_model=excluded.lens_model,
+           iso=excluded.iso,aperture=excluded.aperture,shutter_speed=excluded.shutter_speed,focal_length=excluded.focal_length,
+           latitude=excluded.latitude,longitude=excluded.longitude",
+        params![id, m.make, m.model, m.lens, m.iso, m.aperture, m.shutter, m.focal_length, m.latitude, m.longitude])?;
+    Ok(())
+}
+
+fn filter_sql() -> String {
+    format!("copy_rank=1
+        AND (:q='' OR instr(lumen_fold(v.filename), :q) > 0
+             OR EXISTS(SELECT 1 FROM asset_metadata m WHERE m.asset_id=v.id
+                       AND instr(lumen_fold(COALESCE(m.camera_make,'')||' '||COALESCE(m.camera_model,'')||' '||COALESCE(m.lens_model,'')), :q) > 0))
+        AND (:y='' OR substr({SORT_DATE},1,4)=:y)
+        AND (:mo='' OR substr({SORT_DATE},6,2)=:mo)
+        AND (:fav=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id))
+        AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))")
+}
+
+const SORT_DATE: &str = "COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch'))";
+
+/// What a search box entry means: a date ("2022", "december", "dec 2022", "2022-12"), otherwise text.
+#[derive(Debug, PartialEq)]
+pub struct SearchTerms { pub text: String, pub year: String, pub month: String }
+
+pub fn parse_search(query: &str) -> SearchTerms {
+    const MONTHS: [&str; 12] = ["january","february","march","april","may","june","july","august","september","october","november","december"];
+    let lower = query.trim().to_lowercase();
+    let plain = SearchTerms { text: lower.clone(), year: String::new(), month: String::new() };
+    let (mut year, mut month) = (String::new(), String::new());
+    let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 2 { return plain; }
+    for w in &words {
+        if w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && (1900..=2100).contains(&w.parse::<i32>().unwrap_or(0)) { year = w.to_string(); }
+        else if let Some((y, m)) = w.split_once('-').filter(|(y, m)| y.len() == 4 && m.len() == 2 && y.chars().chain(m.chars()).all(|c| c.is_ascii_digit())) {
+            if (1..=12).contains(&m.parse::<u32>().unwrap_or(0)) { year = y.to_string(); month = m.to_string(); } else { return plain; }
+        }
+        else if let Some(i) = MONTHS.iter().position(|m| *m == *w || (w.len() >= 3 && m.starts_with(*w) && (w.len() == 3 || *w == "sept"))) { month = format!("{:02}", i + 1); }
+        else { return plain; }
+    }
+    if year.is_empty() && month.is_empty() { return plain; }
+    SearchTerms { text: String::new(), year, month }
 }
 
 const ASSET_COLUMNS: &str = "v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
@@ -1208,6 +1311,56 @@ mod tests {
         let d = db.asset_details(&b).unwrap();
         assert_eq!((d.filename.as_str(), d.width, d.height, d.media_type.as_str()), ("b.png", Some(4), Some(3), "photo"));
         assert!(d.path.ends_with("b.png") && d.file_size.unwrap() > 0);
+    }
+
+    #[test]
+    fn camera_and_gps_are_stored_shown_in_details_and_backfilled_for_older_catalogues() {
+        let (_t, root, db, id) = fixture();
+        crate::photo_meta::tests::write_jpeg(&root.join("IMG_1.jpg"), crate::photo_meta::tests::nairobi_fields());
+        db.scan_source(&id).unwrap();
+        let a = only_asset(&db);
+        let d = db.asset_details(&a.id).unwrap();
+        assert_eq!(d.camera.as_deref(), Some("Apple iPhone 14 Pro"));
+        assert_eq!(d.exposure.as_deref(), Some("7 mm  ·  ƒ/1.8  ·  1/250 s  ·  ISO 200"));
+        assert!((d.latitude.unwrap() + 1.2917).abs() < 1e-3 && (d.longitude.unwrap() - 36.8167).abs() < 1e-3);
+        assert_eq!(a.sort_date.as_deref(), Some("2022-12-22 10:15:30"));
+        // an older catalogue has no metadata rows; an unchanged-file rescan fills them in
+        db.conn.lock().unwrap().execute("DELETE FROM asset_metadata", []).unwrap();
+        assert!(db.asset_details(&a.id).unwrap().camera.is_none());
+        db.scan_source(&id).unwrap();
+        assert_eq!(db.asset_details(&a.id).unwrap().camera.as_deref(), Some("Apple iPhone 14 Pro"));
+    }
+
+    #[test]
+    fn search_understands_dates_and_cameras_and_buckets_and_memories_work() {
+        use crate::catalogue::parse_search as p;
+        assert_eq!(p("2022").year, "2022");
+        assert_eq!((p("december").month.as_str(), p("Dec 2022").year.as_str(), p("Dec 2022").month.as_str()), ("12", "2022", "12"));
+        assert_eq!((p("2024-06").year.as_str(), p("2024-06").month.as_str()), ("2024", "06"));
+        assert_eq!(p("may holiday").text, "may holiday", "a date word with other words stays a text search");
+        assert_eq!(p("IMG_2022").text, "img_2022");
+        assert_eq!(p("12345").text, "12345");
+
+        let (_t, root, db, id) = fixture();
+        for n in ["IMG-20221222-WA0001.jpg", "IMG-20201222-WA0002.jpg", "IMG-20240615-WA0003.jpg", "plain.jpg"] { png(&root.join(n), 5); fs::write(root.join(n), { let mut b = fs::read(root.join(n)).unwrap(); b.push(n.len() as u8); b }).ok(); }
+        crate::photo_meta::tests::write_jpeg(&root.join("cam.jpg"), crate::photo_meta::tests::nairobi_fields());
+        db.scan_source(&id).unwrap();
+        // pin the undated file's modified time so the test does not depend on today's date
+        db.conn.lock().unwrap().execute("UPDATE assets SET modified_at='1700000000000000000' WHERE filename='plain.jpg'", []).unwrap(); // 2023-11-14
+        db.refresh_dates().unwrap();
+        let count = |q: &str| db.list_assets(q, "all", 0, 50).unwrap().total;
+        assert_eq!(count("2022"), 2, "WhatsApp 2022 photo + the EXIF photo (Dec 22 2022)");
+        assert_eq!(count("december"), 3);
+        assert_eq!(count("december 2020"), 1);
+        assert_eq!(count("2024-06"), 1);
+        assert_eq!(count("iphone"), 1);
+        assert_eq!(count("apple iphone 14"), 1);
+        assert_eq!(count("wa0003"), 1);
+        let buckets = db.timeline_buckets("", "all").unwrap();
+        assert_eq!(buckets.iter().map(|b| (b.month.as_str(), b.count)).take(3).collect::<Vec<_>>(), [("2024-06", 1), ("2023-11", 1), ("2022-12", 2)]);
+        let memories = db.on_this_day("12-22", 2026).unwrap();
+        assert_eq!(memories.iter().map(|g| (g.year, g.total)).collect::<Vec<_>>(), [(2022, 2), (2020, 1)]);
+        assert!(db.on_this_day("11-14", 2026).unwrap().is_empty(), "plain.jpg is dated by its file date, so it is not a memory");
     }
 
     #[test]
