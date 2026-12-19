@@ -11,9 +11,6 @@ use std::{
     time::UNIX_EPOCH,
 };
 use uuid::Uuid;
-#[cfg(target_os = "macos")]
-use std::sync::OnceLock;
-
 pub struct Db { conn: Mutex<Connection>, scan_lock: Mutex<()>, cache_dir: PathBuf }
 
 #[derive(Serialize)]
@@ -226,24 +223,31 @@ const FRAME_HELPER_SOURCE: &str = include_str!("frame.swift");
 /// A tiny AVFoundation program, compiled once with the Command Line Tools that Lumen's installer
 /// already requires. Returns None (once, remembered) if it cannot be built.
 #[cfg(target_os = "macos")]
-fn frame_helper(cache_dir: &Path) -> Option<&'static PathBuf> {
-    static HELPER: OnceLock<Option<PathBuf>> = OnceLock::new();
-    HELPER.get_or_init(|| {
-        let bin = cache_dir.join("lumen-frame-v1");
-        if bin.is_file() { return Some(bin); }
+fn frame_helper(cache_dir: &Path) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUILD: Mutex<()> = Mutex::new(());
+    static GAVE_UP: AtomicBool = AtomicBool::new(false);
+    let bin = cache_dir.join("lumen-frame-v1");
+    if bin.is_file() { return Some(bin); }
+    let _one_at_a_time = BUILD.lock().ok()?;
+    if bin.is_file() { return Some(bin); }
+    if GAVE_UP.load(Ordering::Relaxed) { return None; }
+    let built = (|| {
         let clt = run_tool(std::process::Command::new("/usr/bin/xcode-select").arg("-p"), 10).ok()?;
         if !clt.status.success() { return None; }
         let src = cache_dir.join("lumen-frame-v1.swift");
         fs::write(&src, FRAME_HELPER_SOURCE).ok()?;
         let tmp = cache_dir.join("lumen-frame-v1.tmp");
-        let built = run_tool(std::process::Command::new("/usr/bin/swiftc").arg("-O").arg("-o").arg(&tmp).arg(&src), 240).ok()?;
-        if !built.status.success() {
-            log_thumbnail_problem(cache_dir, &format!("swiftc failed: {}", String::from_utf8_lossy(&built.stderr)));
+        let out = run_tool(std::process::Command::new("/usr/bin/swiftc").arg("-O").arg("-o").arg(&tmp).arg(&src), 240).ok()?;
+        if !out.status.success() {
+            log_thumbnail_problem(cache_dir, &format!("swiftc failed: {}", String::from_utf8_lossy(&out.stderr)));
             return None;
         }
         fs::rename(&tmp, &bin).ok()?;
-        Some(bin)
-    }).as_ref()
+        Some(bin.clone())
+    })();
+    if built.is_none() { GAVE_UP.store(true, Ordering::Relaxed); }
+    built
 }
 
 #[cfg(target_os = "macos")]
@@ -251,7 +255,7 @@ fn avfoundation_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Resul
     let helper = frame_helper(cache_dir).ok_or_else(|| anyhow::anyhow!("the AVFoundation helper is unavailable"))?;
     let png = cache_dir.join(format!("{sha}.av.png"));
     let _ = fs::remove_file(&png);
-    let out = run_tool(std::process::Command::new(helper).arg(path).arg(&png), 45)?;
+    let out = run_tool(std::process::Command::new(&helper).arg(path).arg(&png), 45)?;
     let image = if out.status.success() { image::open(&png).map_err(Into::into) }
         else { Err(anyhow::anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim())) };
     let _ = fs::remove_file(&png);
@@ -1133,6 +1137,7 @@ mod tests {
     fn corrupt_video_does_not_stall_the_scan_on_macos() {
         let (_t, root, db, id) = fixture();
         fs::write(root.join("truncated.mp4"), b"not really a video").unwrap();
+        let _ = frame_helper(&db.cache_dir); // the one-off helper compile is not what is being timed
         let started = std::time::Instant::now();
         db.scan_source(&id).unwrap();
         assert!(started.elapsed().as_secs() < 10, "took {:?}", started.elapsed());
