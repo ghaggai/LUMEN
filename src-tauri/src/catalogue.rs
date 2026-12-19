@@ -11,6 +11,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 use uuid::Uuid;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 
 pub struct Db { conn: Mutex<Connection>, scan_lock: Mutex<()>, cache_dir: PathBuf }
 
@@ -91,7 +93,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 /// Identifies the tools available for video work. A video that could not be processed
 /// is retried only when this changes (e.g. the user installs ffmpeg), not on every scan.
 fn video_tools() -> String {
-    format!("v2,{}{}{}", if cfg!(target_os = "macos") { "ql," } else { "" },
+    format!("v3,{}{}{}", if cfg!(target_os = "macos") { "ql," } else { "" },
         if find_tool("ffmpeg").is_some() { "ffmpeg," } else { "" },
         if find_tool("ffprobe").is_some() { "ffprobe" } else { "" })
 }
@@ -218,6 +220,54 @@ fn needs_system_decoder(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+const FRAME_HELPER_SOURCE: &str = include_str!("frame.swift");
+
+/// A tiny AVFoundation program, compiled once with the Command Line Tools that Lumen's installer
+/// already requires. Returns None (once, remembered) if it cannot be built.
+#[cfg(target_os = "macos")]
+fn frame_helper(cache_dir: &Path) -> Option<&'static PathBuf> {
+    static HELPER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HELPER.get_or_init(|| {
+        let bin = cache_dir.join("lumen-frame-v1");
+        if bin.is_file() { return Some(bin); }
+        let clt = run_tool(std::process::Command::new("/usr/bin/xcode-select").arg("-p"), 10).ok()?;
+        if !clt.status.success() { return None; }
+        let src = cache_dir.join("lumen-frame-v1.swift");
+        fs::write(&src, FRAME_HELPER_SOURCE).ok()?;
+        let tmp = cache_dir.join("lumen-frame-v1.tmp");
+        let built = run_tool(std::process::Command::new("/usr/bin/swiftc").arg("-O").arg("-o").arg(&tmp).arg(&src), 240).ok()?;
+        if !built.status.success() {
+            log_thumbnail_problem(cache_dir, &format!("swiftc failed: {}", String::from_utf8_lossy(&built.stderr)));
+            return None;
+        }
+        fs::rename(&tmp, &bin).ok()?;
+        Some(bin)
+    }).as_ref()
+}
+
+#[cfg(target_os = "macos")]
+fn avfoundation_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<image::DynamicImage> {
+    let helper = frame_helper(cache_dir).ok_or_else(|| anyhow::anyhow!("the AVFoundation helper is unavailable"))?;
+    let png = cache_dir.join(format!("{sha}.av.png"));
+    let _ = fs::remove_file(&png);
+    let out = run_tool(std::process::Command::new(helper).arg(path).arg(&png), 45)?;
+    let image = if out.status.success() { image::open(&png).map_err(Into::into) }
+        else { Err(anyhow::anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim())) };
+    let _ = fs::remove_file(&png);
+    image
+}
+
+/// Why a thumbnail could not be made, kept in the cache folder so it can be inspected.
+#[cfg(target_os = "macos")]
+fn log_thumbnail_problem(cache_dir: &Path, message: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(cache_dir.join("thumbnail-problems.log")) {
+        let _ = writeln!(f, "{}", message.trim());
+    }
+}
+
+#[cfg(target_os = "macos")]
 /// Renders a video frame with macOS QuickLook (`qlmanage`), which ships with the OS.
 fn quicklook_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Result<image::DynamicImage> {
     let work = cache_dir.join(format!("{sha}.ql"));
@@ -570,20 +620,26 @@ impl Db {
 
     /// A frame from the video, as a JPEG thumbnail. macOS decodes its own formats through
     /// QuickLook; everything else needs ffmpeg.
-    fn make_video_thumbnail(&self, path: &Path, sha: &str, duration: Option<f64>, has_movie: bool) -> anyhow::Result<PathBuf> {
+    fn make_video_thumbnail(&self, path: &Path, sha: &str, duration: Option<f64>, #[allow(unused_variables)] has_movie: bool) -> anyhow::Result<PathBuf> {
         let output = self.cache_dir.join(format!("{}.jpg", sha));
         if output.exists() { return Ok(output); }
         let partial = output.with_extension("jpg.partial");
         let result = (|| -> anyhow::Result<()> {
-            // QuickLook hangs on corrupt files, so it only sees ones whose header we could read.
-            if cfg!(target_os = "macos") && is_apple_video(path) && has_movie {
-                match quicklook_frame(path, &self.cache_dir, sha) {
-                    Ok(image) => {
+            if cfg!(target_os = "macos") && is_apple_video(path) {
+                #[cfg(target_os = "macos")]
+                {
+                    // AVFoundation first (what Photos uses, copes with iPhone HEVC), then QuickLook.
+                    // QuickLook hangs on corrupt files, so it only sees ones with a readable movie header.
+                    let mut frame = avfoundation_frame(path, &self.cache_dir, sha);
+                    if let Err(e) = &frame { log_thumbnail_problem(&self.cache_dir, &format!("{}: AVFoundation: {e}", path.display())); }
+                    if frame.is_err() && has_movie {
+                        frame = quicklook_frame(path, &self.cache_dir, sha);
+                        if let Err(e) = &frame { log_thumbnail_problem(&self.cache_dir, &format!("{}: QuickLook: {e}", path.display())); }
+                    }
+                    if let Ok(image) = frame {
                         image.thumbnail(480, 480).to_rgb8().save_with_format(&partial, image::ImageFormat::Jpeg)?;
                         return Ok(());
                     }
-                    Err(err) if find_tool("ffmpeg").is_none() => return Err(err),
-                    Err(_) => {}
                 }
             }
             let ffmpeg = find_tool("ffmpeg").ok_or_else(|| anyhow::anyhow!("No tool available to thumbnail this video"))?;
@@ -1056,6 +1112,20 @@ mod tests {
         assert!(image.width() > 0 && image.width() > image.height(), "{}x{}", image.width(), image.height());
         let (min, max) = image.to_luma8().pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
         assert!(max - min > 60, "looks like a blank or icon image, not the test pattern ({min}..{max})");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn avfoundation_helper_renders_upright_frames_for_mp4_and_mov() {
+        let temp = tempdir().unwrap();
+        for (name, bytes, portrait) in [("clip.mp4", CLIP, false), ("portrait.MOV", ROTATED, true)] {
+            let f = temp.path().join(name);
+            fs::write(&f, bytes).unwrap();
+            let image = avfoundation_frame(&f, temp.path(), "abc").expect("AVFoundation should render the frame");
+            assert_eq!(image.height() > image.width(), portrait, "{name}: {}x{}", image.width(), image.height());
+            let (min, max) = image.to_luma8().pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
+            assert!(max - min > 60, "{name} looks blank ({min}..{max})");
+        }
     }
 
     #[cfg(target_os = "macos")]
