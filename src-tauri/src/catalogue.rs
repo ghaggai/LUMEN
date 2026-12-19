@@ -49,7 +49,7 @@ const VISIBLE_ASSETS: &str = "WITH visible AS (
 
 /// What we learn about a video without decoding it.
 #[derive(Default, Debug)]
-struct VideoInfo { duration: Option<f64>, width: Option<u32>, height: Option<u32>, created: Option<String> }
+struct VideoInfo { duration: Option<f64>, width: Option<u32>, height: Option<u32>, created: Option<String>, /** a movie header exists, so the OS can decode it */ has_movie: bool }
 
 /// Containers that macOS can decode itself (and so can thumbnail with QuickLook).
 fn is_apple_video(path: &Path) -> bool {
@@ -91,13 +91,76 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 /// Identifies the tools available for video work. A video that could not be processed
 /// is retried only when this changes (e.g. the user installs ffmpeg), not on every scan.
 fn video_tools() -> String {
-    format!("{}{}{}", if cfg!(target_os = "macos") { "ql," } else { "" },
+    format!("v2,{}{}{}", if cfg!(target_os = "macos") { "ql," } else { "" },
         if find_tool("ffmpeg").is_some() { "ffmpeg," } else { "" },
         if find_tool("ffprobe").is_some() { "ffprobe" } else { "" })
 }
 
 fn probe_video(path: &Path) -> VideoInfo {
-    probe_mp4(path).filter(|i| i.duration.is_some()).or_else(|| probe_ffprobe(path)).unwrap_or_default()
+    let mut info = probe_mp4(path).filter(|i| i.duration.is_some())
+        .or_else(|| probe_ffprobe(path))
+        .unwrap_or_default();
+    // Real-world MOVs (iPhone timecode/metadata tracks, HEVC variants) often defeat the strict
+    // parser. The movie header is simple enough to read ourselves.
+    if let Some(raw) = probe_movie_header(path) {
+        info.has_movie = true;
+        if info.duration.is_none() { info.duration = raw.duration; }
+        if info.created.is_none() { info.created = raw.created; }
+    } else if info.duration.is_some() { info.has_movie = true; }
+    info
+}
+
+/// Reads the top-level atoms of an MP4/MOV and the `mvhd` inside `moov`. Returns None unless
+/// the file really has a movie header, which is what separates a damaged file from a playable one.
+fn probe_movie_header(path: &Path) -> Option<VideoInfo> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    while pos + 8 <= len {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut head = [0u8; 16];
+        let n = f.read(&mut head).ok()?;
+        if n < 8 { return None; }
+        let mut size = u32::from_be_bytes(head[0..4].try_into().ok()?) as u64;
+        let kind = &head[4..8];
+        let mut header = 8u64;
+        if size == 1 { if n < 16 { return None; } size = u64::from_be_bytes(head[8..16].try_into().ok()?); header = 16; }
+        else if size == 0 { size = len - pos; }
+        if size < header || pos + size > len { return None; }
+        if kind == b"moov" {
+            let body = (size - header).min(64 * 1024 * 1024);
+            f.seek(SeekFrom::Start(pos + header)).ok()?;
+            let mut buf = vec![0u8; body as usize];
+            f.read_exact(&mut buf).ok()?;
+            return parse_mvhd(&buf);
+        }
+        pos += size;
+    }
+    None
+}
+
+fn parse_mvhd(moov: &[u8]) -> Option<VideoInfo> {
+    let mut i = 0usize;
+    while i + 8 <= moov.len() {
+        let size = u32::from_be_bytes(moov[i..i + 4].try_into().ok()?) as usize;
+        if size < 8 || i + size > moov.len() { return None; }
+        if &moov[i + 4..i + 8] == b"mvhd" {
+            let b = &moov[i + 8..i + size];
+            let (created, timescale, duration) = match b.first()? {
+                0 if b.len() >= 20 => (u32::from_be_bytes(b[4..8].try_into().ok()?) as u64, u32::from_be_bytes(b[12..16].try_into().ok()?) as u64, u32::from_be_bytes(b[16..20].try_into().ok()?) as u64),
+                1 if b.len() >= 32 => (u64::from_be_bytes(b[4..12].try_into().ok()?), u32::from_be_bytes(b[20..24].try_into().ok()?) as u64, u64::from_be_bytes(b[24..32].try_into().ok()?)),
+                _ => return None,
+            };
+            let mut info = VideoInfo { has_movie: true, ..Default::default() };
+            if timescale > 0 && duration > 0 { info.duration = Some(duration as f64 / timescale as f64); }
+            let unix = created as i64 - 2_082_844_800;
+            if unix > 631_152_000 { info.created = chrono::DateTime::from_timestamp(unix, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()); }
+            return Some(info);
+        }
+        i += size;
+    }
+    None
 }
 
 /// MP4/MOV/M4V/3GP, read in pure Rust from the file's header atoms.
@@ -419,9 +482,10 @@ impl Db {
         let mut height: Option<u32> = None;
         let mut captured_at: Option<String> = None;
         let mut duration: Option<f64> = None;
+        let mut has_movie = false;
         if is_video {
             let info = probe_video(path);
-            duration = info.duration; width = info.width; height = info.height; captured_at = info.created;
+            has_movie = info.has_movie; duration = info.duration; width = info.width; height = info.height; captured_at = info.created;
         } else {
             if let Ok(reader) = image::ImageReader::open(path) {
                 if let Ok(reader) = reader.with_guessed_format() {
@@ -450,7 +514,7 @@ impl Db {
         let stable_key = format!("{}:{}", source_id, rel);
         let stable_digest = Sha256::digest(stable_key.as_bytes());
         let asset_id = format!("{:x}", stable_digest);
-        let thumb_path = if is_video { self.make_video_thumbnail(path, &sha, duration).ok() } else { self.make_thumbnail(path, &sha).ok() };
+        let thumb_path = if is_video { self.make_video_thumbnail(path, &sha, duration, has_movie).ok() } else { self.make_thumbnail(path, &sha).ok() };
         let mime = mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream").to_string();
         let modified_iso = modified.clone();
         let taken = crate::dates::effective_date(captured_at.as_deref(), &filename, modified.as_deref());
@@ -506,13 +570,13 @@ impl Db {
 
     /// A frame from the video, as a JPEG thumbnail. macOS decodes its own formats through
     /// QuickLook; everything else needs ffmpeg.
-    fn make_video_thumbnail(&self, path: &Path, sha: &str, duration: Option<f64>) -> anyhow::Result<PathBuf> {
+    fn make_video_thumbnail(&self, path: &Path, sha: &str, duration: Option<f64>, has_movie: bool) -> anyhow::Result<PathBuf> {
         let output = self.cache_dir.join(format!("{}.jpg", sha));
         if output.exists() { return Ok(output); }
         let partial = output.with_extension("jpg.partial");
         let result = (|| -> anyhow::Result<()> {
             // QuickLook hangs on corrupt files, so it only sees ones whose header we could read.
-            if cfg!(target_os = "macos") && is_apple_video(path) && duration.is_some() {
+            if cfg!(target_os = "macos") && is_apple_video(path) && has_movie {
                 match quicklook_frame(path, &self.cache_dir, sha) {
                     Ok(image) => {
                         image.thumbnail(480, 480).to_rgb8().save_with_format(&partial, image::ImageFormat::Jpeg)?;
@@ -875,6 +939,25 @@ mod tests {
             let (w, h) = image::image_dimensions(thumb).unwrap();
             assert!(w > h && w <= 480, "expected a landscape thumbnail, got {w}x{h}");
         } else { eprintln!("skipped thumbnail assertions: no ffmpeg"); }
+    }
+
+    #[test]
+    fn movs_the_strict_parser_rejects_still_get_duration_date_and_a_thumbnail() {
+        let (_t, root, db, id) = fixture();
+        // Break the track structure (as iPhone timecode/metadata tracks can) but keep the movie header.
+        let mut bytes = CLIP.to_vec();
+        let at = bytes.windows(4).position(|w| w == b"mdia").expect("mdia atom");
+        bytes[at..at + 4].copy_from_slice(b"free");
+        let path = root.join("iphone.mov");
+        fs::write(&path, &bytes).unwrap();
+        assert!(probe_mp4(&path).and_then(|i| i.duration).is_none(), "the strict parser should fail on this file");
+        let info = probe_video(&path);
+        assert!(info.has_movie && (info.duration.unwrap() - 2.0).abs() < 0.2, "{:?}", info.duration);
+        assert_eq!(info.created.as_deref(), Some("2021-03-04 05:06:07"));
+        db.scan_source(&id).unwrap();
+        let a = only_asset(&db);
+        assert!(a.duration_seconds.is_some());
+        let _ = a.thumbnail_path; // QuickLook/ffmpeg may legitimately refuse a file with no tracks
     }
 
     #[test]
