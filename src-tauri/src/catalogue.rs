@@ -11,7 +11,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 use uuid::Uuid;
-pub struct Db { conn: Mutex<Connection>, scan_lock: Mutex<()>, cache_dir: PathBuf }
+pub struct Db { pub(crate) conn: Mutex<Connection>, scan_lock: Mutex<()>, pub(crate) cache_dir: PathBuf }
 
 #[derive(Serialize)]
 pub struct Source {
@@ -41,8 +41,11 @@ pub struct AssetDetails {
     pub duration_seconds: Option<f64>, pub date: Option<String>, pub date_source: Option<String>,
     pub favorite: bool, pub albums: Vec<String>,
     pub camera: Option<String>, pub lens: Option<String>, pub exposure: Option<String>,
-    pub latitude: Option<f64>, pub longitude: Option<f64>
+    pub latitude: Option<f64>, pub longitude: Option<f64>,
+    pub labels: Vec<String>, pub people: Vec<PersonRef>
 }
+#[derive(Serialize)]
+pub struct PersonRef { pub id: String, pub name: Option<String> }
 #[derive(Serialize)]
 pub struct Bucket { pub month: String, pub count: i64 }
 #[derive(Serialize)]
@@ -57,7 +60,7 @@ pub struct AssetPage { pub items: Vec<Asset>, pub total: i64 }
 
 /// Available assets, one row per file on disk. When sources overlap (a folder and
 /// one of its subfolders) the same file has a row in each; the outermost source wins.
-const VISIBLE_ASSETS: &str = "WITH visible AS (
+pub(crate) const VISIBLE_ASSETS: &str = "WITH visible AS (
     SELECT a.*, ROW_NUMBER() OVER (
         PARTITION BY rtrim(s.root_path,'/') || '/' || a.relative_path
         ORDER BY length(s.root_path), a.id) AS copy_rank
@@ -75,7 +78,7 @@ fn is_apple_video(path: &Path) -> bool {
 
 /// Runs a helper tool and gives up on it after `secs`. A wedged helper (QuickLook without a
 /// GUI session, ffmpeg on a damaged file) must not be able to freeze a library scan.
-fn run_tool(cmd: &mut std::process::Command, secs: u64) -> anyhow::Result<std::process::Output> {
+pub(crate) fn run_tool(cmd: &mut std::process::Command, secs: u64) -> anyhow::Result<std::process::Output> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     // Drain both pipes concurrently so a chatty tool cannot fill one and block.
@@ -282,7 +285,7 @@ fn avfoundation_frame(path: &Path, cache_dir: &Path, sha: &str) -> anyhow::Resul
 
 /// Why a thumbnail could not be made, kept in the cache folder so it can be inspected.
 #[cfg(target_os = "macos")]
-fn log_thumbnail_problem(cache_dir: &Path, message: &str) {
+pub(crate) fn log_thumbnail_problem(cache_dir: &Path, message: &str) {
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(cache_dir.join("thumbnail-problems.log")) {
         let _ = writeln!(f, "{}", message.trim());
@@ -352,6 +355,7 @@ impl Db {
             }
         }
         conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_taken ON assets(taken_at)", [])?;
+        crate::intelligence::init_schema(&conn)?;
         // Dates for files indexed before filename dates existed (or when the rules change).
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < crate::dates::DATE_LOGIC_VERSION {
@@ -704,14 +708,10 @@ impl Db {
 
     /// `scope` is "all", "favorites" or "album:<id>".
     pub fn list_assets(&self, query: &str, scope: &str, offset: i64, limit: i64) -> anyhow::Result<AssetPage> {
-        let terms = parse_search(query);
-        let favorites = (scope == "favorites") as i64;
-        let album = scope.strip_prefix("album:").unwrap_or("").to_string();
+        let f = Filter::new(query, scope);
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let filter = filter_sql();
-        let total = conn.query_row(
-            &format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"),
-            rusqlite::named_params! {":q": terms.text, ":y": terms.year, ":mo": terms.month, ":fav": favorites, ":album": album}, |r| r.get(0))?;
+        let filter = Filter::sql();
+        let total = conn.query_row(&format!("{VISIBLE_ASSETS} SELECT COUNT(*) FROM visible v WHERE {filter}"), &*f.params(), |r| r.get(0))?;
         let mut stmt = conn.prepare(&format!(
             "{VISIBLE_ASSETS}
              SELECT {ASSET_COLUMNS}
@@ -720,9 +720,10 @@ impl Db {
              ORDER BY sort_date DESC, v.filename DESC, v.id
              LIMIT :lim OFFSET :off"
         ))?;
-        let rows = stmt.query_map(
-            rusqlite::named_params! {":q": terms.text, ":y": terms.year, ":mo": terms.month, ":fav": favorites, ":album": album, ":lim": limit.clamp(1, 1000), ":off": offset.max(0)},
-            asset_from_row)?;
+        let (lim, off) = (limit.clamp(1, 1000), offset.max(0));
+        let mut params = f.params();
+        params.push((":lim", &lim)); params.push((":off", &off));
+        let rows = stmt.query_map(&*params, asset_from_row)?;
         Ok(AssetPage { items: rows.collect::<Result<Vec<_>,_>>()?, total })
     }
 
@@ -801,6 +802,13 @@ impl Db {
     }
 
     pub fn asset_details(&self, id: &str) -> anyhow::Result<AssetDetails> {
+        let mut d = self.asset_details_core(id)?;
+        d.labels = self.labels_for_asset(id)?;
+        d.people = self.people_in_asset(id)?.into_iter().map(|(id, name)| PersonRef { id, name }).collect();
+        Ok(d)
+    }
+
+    fn asset_details_core(&self, id: &str) -> anyhow::Result<AssetDetails> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let mut d = conn.query_row(
             "SELECT a.id,a.filename,a.relative_path,s.name,s.root_path,a.media_type,a.file_size,a.width,a.height,a.duration_seconds,
@@ -813,7 +821,7 @@ impl Db {
                 Ok(AssetDetails { id: r.get(0)?, filename: r.get(1)?, folder, source: r.get(3)?,
                     path: Path::new(&root).join(&rel).to_string_lossy().to_string(), media_type: r.get(5)?, file_size: r.get(6)?,
                     width: r.get(7)?, height: r.get(8)?, duration_seconds: r.get(9)?, date: r.get(10)?, date_source: r.get(11)?,
-                    favorite: r.get(12)?, albums: vec![], camera: None, lens: None, exposure: None, latitude: None, longitude: None })
+                    favorite: r.get(12)?, albums: vec![], camera: None, lens: None, exposure: None, latitude: None, longitude: None, labels: vec![], people: vec![] })
             }).optional()?.ok_or_else(|| anyhow::anyhow!("This file is no longer in the library"))?;
         if let Some((make, model, lens, iso, aperture, shutter, focal, lat, lon)) = conn.query_row(
             "SELECT camera_make,camera_model,lens_model,iso,aperture,shutter_speed,focal_length,latitude,longitude FROM asset_metadata WHERE asset_id=?1", [id],
@@ -834,14 +842,11 @@ impl Db {
 
     /// Photos per month for the current view, newest first. Drives the date scrubber.
     pub fn timeline_buckets(&self, query: &str, scope: &str) -> anyhow::Result<Vec<Bucket>> {
-        let terms = parse_search(query);
-        let favorites = (scope == "favorites") as i64;
-        let album = scope.strip_prefix("album:").unwrap_or("").to_string();
+        let f = Filter::new(query, scope);
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let mut stmt = conn.prepare(&format!("{VISIBLE_ASSETS}
-            SELECT COALESCE(substr({SORT_DATE},1,7),'') AS month, COUNT(*) FROM visible v WHERE {} GROUP BY month ORDER BY month DESC", filter_sql()))?;
-        let rows = stmt.query_map(rusqlite::named_params! {":q": terms.text, ":y": terms.year, ":mo": terms.month, ":fav": favorites, ":album": album},
-            |r| Ok(Bucket { month: r.get(0)?, count: r.get(1)? }))?;
+            SELECT COALESCE(substr({SORT_DATE},1,7),'') AS month, COUNT(*) FROM visible v WHERE {} GROUP BY month ORDER BY month DESC", Filter::sql()))?;
+        let rows = stmt.query_map(&*f.params(), |r| Ok(Bucket { month: r.get(0)?, count: r.get(1)? }))?;
         Ok(rows.collect::<Result<Vec<_>,_>>()?)
     }
 
@@ -898,18 +903,64 @@ fn store_photo_meta(conn: &Connection, id: &str, m: &crate::photo_meta::PhotoMet
     Ok(())
 }
 
-fn filter_sql() -> String {
-    format!("copy_rank=1
+/// Everything a search box entry or a view (favorites, an album, a person, a smart album) can ask of the library.
+pub(crate) struct Filter {
+    q: String, syn: String, y: String, mo: String, fav: i64, album: String, person: String, labels: String, range_start: String, range_end: String,
+}
+
+/// Plain-language words people use for what Vision calls things.
+fn synonym(word: &str) -> &'static str {
+    match word {
+        "puppy" | "puppies" | "doggy" | "dogs" => "dog",
+        "kitten" | "kitty" | "cats" | "kittens" => "cat",
+        "sea" | "ocean" | "seaside" | "shore" | "coast" | "beaches" => "beach",
+        "mountains" | "hill" | "hills" => "mountain",
+        "flowers" => "flower",
+        "cars" | "vehicle" => "car",
+        "meal" | "dinner" | "lunch" | "breakfast" => "food",
+        _ => "",
+    }
+}
+
+impl Filter {
+    pub(crate) fn new(query: &str, scope: &str) -> Self {
+        let terms = parse_search(query);
+        let syn = synonym(&terms.text).to_string();
+        let mut f = Filter { q: terms.text, syn, y: terms.year, mo: terms.month, fav: 0, album: String::new(), person: String::new(),
+                             labels: String::new(), range_start: String::new(), range_end: String::new() };
+        if scope == "favorites" { f.fav = 1; }
+        else if let Some(id) = scope.strip_prefix("album:") { f.album = id.to_string(); }
+        else if let Some(id) = scope.strip_prefix("person:") { f.person = id.to_string(); }
+        else if let Some(l) = scope.strip_prefix("labels:") { f.labels = l.to_string(); }
+        else if let Some(r) = scope.strip_prefix("range:") { if let Some((a, b)) = r.split_once("..") { f.range_start = a.to_string(); f.range_end = b.to_string(); } }
+        f
+    }
+
+    pub(crate) fn params(&self) -> Vec<(&'static str, &dyn rusqlite::ToSql)> {
+        vec![(":q", &self.q), (":syn", &self.syn), (":y", &self.y), (":mo", &self.mo), (":fav", &self.fav), (":album", &self.album),
+             (":person", &self.person), (":labels", &self.labels), (":rs", &self.range_start), (":re", &self.range_end)]
+    }
+
+    pub(crate) fn sql() -> String {
+        format!("copy_rank=1
         AND (:q='' OR instr(lumen_fold(v.filename), :q) > 0
              OR EXISTS(SELECT 1 FROM asset_metadata m WHERE m.asset_id=v.id
-                       AND instr(lumen_fold(COALESCE(m.camera_make,'')||' '||COALESCE(m.camera_model,'')||' '||COALESCE(m.lens_model,'')), :q) > 0))
+                       AND instr(lumen_fold(COALESCE(m.camera_make,'')||' '||COALESCE(m.camera_model,'')||' '||COALESCE(m.lens_model,'')), :q) > 0)
+             OR EXISTS(SELECT 1 FROM asset_labels l WHERE l.asset_id=v.id AND l.confidence>=0.3
+                       AND (instr(replace(l.label,'_',' '), :q) > 0 OR (:syn<>'' AND instr(replace(l.label,'_',' '), :syn) > 0)))
+             OR EXISTS(SELECT 1 FROM faces fc JOIN people p ON p.id=fc.person_id
+                       WHERE fc.asset_id=v.id AND p.display_name IS NOT NULL AND instr(lumen_fold(p.display_name), :q) > 0))
         AND (:y='' OR substr({SORT_DATE},1,4)=:y)
         AND (:mo='' OR substr({SORT_DATE},6,2)=:mo)
         AND (:fav=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id))
-        AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))")
+        AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))
+        AND (:person='' OR EXISTS(SELECT 1 FROM faces fc WHERE fc.asset_id=v.id AND fc.person_id=:person))
+        AND (:labels='' OR EXISTS(SELECT 1 FROM asset_labels l WHERE l.asset_id=v.id AND l.confidence>=0.5 AND instr('|'||:labels||'|', '|'||l.label||'|') > 0))
+        AND (:rs='' OR substr({SORT_DATE},1,10) BETWEEN :rs AND :re)")
+    }
 }
 
-const SORT_DATE: &str = "COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch'))";
+pub(crate) const SORT_DATE: &str = "COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch'))";
 
 /// What a search box entry means: a date ("2022", "december", "dec 2022", "2022-12"), otherwise text.
 #[derive(Debug, PartialEq)]
@@ -934,12 +985,12 @@ pub fn parse_search(query: &str) -> SearchTerms {
     SearchTerms { text: String::new(), year, month }
 }
 
-const ASSET_COLUMNS: &str = "v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
+pub(crate) const ASSET_COLUMNS: &str = "v.id,v.filename,v.captured_at,v.width,v.height,t.thumbnail_path,v.media_type,v.duration_seconds,
     COALESCE(v.taken_at, v.captured_at, datetime(CAST(v.modified_at AS INTEGER)/1000000000,'unixepoch')) AS sort_date,
     v.taken_source, EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id)";
 
-fn asset_from_row(r: &rusqlite::Row) -> rusqlite::Result<Asset> { asset_from_row_at(r, 0) }
-fn asset_from_row_at(r: &rusqlite::Row, o: usize) -> rusqlite::Result<Asset> {
+pub(crate) fn asset_from_row(r: &rusqlite::Row) -> rusqlite::Result<Asset> { asset_from_row_at(r, 0) }
+pub(crate) fn asset_from_row_at(r: &rusqlite::Row, o: usize) -> rusqlite::Result<Asset> {
     Ok(Asset {
         id: r.get(o)?, filename: r.get(o+1)?, captured_at: r.get(o+2)?, width: r.get(o+3)?, height: r.get(o+4)?,
         thumbnail_path: r.get(o+5)?, media_type: r.get(o+6)?, duration_seconds: r.get(o+7)?,
