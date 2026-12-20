@@ -955,7 +955,7 @@ impl Filter {
         AND (:fav=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=v.id))
         AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))
         AND (:person='' OR EXISTS(SELECT 1 FROM faces fc WHERE fc.asset_id=v.id AND fc.person_id=:person))
-        AND (:labels='' OR EXISTS(SELECT 1 FROM asset_labels l WHERE l.asset_id=v.id AND l.confidence>=0.5 AND instr('|'||:labels||'|', '|'||l.label||'|') > 0))
+        AND (:labels='' OR EXISTS(SELECT 1 FROM asset_labels l WHERE l.asset_id=v.id AND l.confidence>=0.4 AND instr('|'||:labels||'|', '|'||l.label||'|') > 0))
         AND (:rs='' OR substr({SORT_DATE},1,10) BETWEEN :rs AND :re)")
     }
 }
