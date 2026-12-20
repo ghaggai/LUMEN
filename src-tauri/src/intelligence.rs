@@ -27,6 +27,11 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute(&format!("ALTER TABLE people ADD COLUMN {column}"), [])?;
         }
     }
+    // Faces described by the first version (Apple Vision) cannot be compared with ArcFace vectors: start over once so every photo is re-read.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS intelligence_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+    if !conn.prepare("SELECT 1 FROM intelligence_meta WHERE key='face_model'")?.exists([])? {
+        conn.execute_batch("DELETE FROM faces; DELETE FROM people; DELETE FROM asset_analysis; INSERT INTO intelligence_meta(key,value) VALUES('face_model','arcface-mbf-v1');")?;
+    }
     Ok(())
 }
 

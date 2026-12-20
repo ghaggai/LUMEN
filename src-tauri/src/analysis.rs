@@ -1,14 +1,13 @@
 //! Understanding what is in a photo: scene labels and faces. Runs entirely on the device.
 //! macOS uses Apple's Vision framework through a small Swift helper; other systems have no analyzer.
 use anyhow::Context;
-use base64::Engine;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// Bump to re-analyze every photo (for example after improving the helper).
-pub const ANALYSIS_VERSION: i64 = 1;
-/// How alike two faces must be (cosine distance) to be called the same person. Tuned on real faces in CI.
-pub const FACE_MATCH_DISTANCE: f32 = 0.35;
+pub const ANALYSIS_VERSION: i64 = 2;
+/// How alike two faces must be (cosine distance between ArcFace vectors) to be called the same person. Real portraits: same person up to 0.29, different people from 0.95.
+pub const FACE_MATCH_DISTANCE: f32 = 0.55;
 /// A new person needs at least this many faces, so one-off passers-by do not clutter People.
 pub const MIN_FACES_PER_PERSON: usize = 2;
 
@@ -26,20 +25,13 @@ pub type Analyzer = dyn Fn(&Path, &Path) -> anyhow::Result<Analysis> + Send + Sy
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Deserialize)]
-struct RawFace { x: f64, y: f64, w: f64, h: f64, quality: f64, embedding: String, crop: Option<String> }
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Deserialize)]
-struct RawAnalysis { labels: Vec<Label>, faces: Vec<RawFace> }
+struct RawAnalysis { labels: Vec<Label>, image: Option<String> }
 
+/// What the Swift helper prints: scene labels and the file name of the upright working copy it saved for face finding.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn parse_helper_output(json: &[u8], crop_dir: &Path) -> anyhow::Result<Analysis> {
+pub fn parse_helper_output(json: &[u8], work_dir: &Path) -> anyhow::Result<(Vec<Label>, Option<PathBuf>)> {
     let raw: RawAnalysis = serde_json::from_slice(json).context("unreadable analyzer output")?;
-    let mut faces = Vec::new();
-    for f in raw.faces {
-        let bytes = base64::engine::general_purpose::STANDARD.decode(f.embedding.as_bytes()).context("bad face vector")?;
-        faces.push(FoundFace { x: f.x, y: f.y, w: f.w, h: f.h, quality: f.quality, embedding: blob_to_vec(&bytes), crop: f.crop.map(|c| crop_dir.join(c)) });
-    }
-    Ok(Analysis { labels: raw.labels, faces })
+    Ok((raw.labels, raw.image.map(|f| work_dir.join(f))))
 }
 
 pub fn vec_to_blob(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() }
@@ -91,6 +83,31 @@ pub fn cluster(vectors: &[Vec<f32>], threshold: f32) -> Vec<Vec<usize>> {
     groups.into_iter().map(|(_, m)| m).collect()
 }
 
+// ---------------------------------------------------------------- faces (all platforms)
+
+static FACE_MODELS: std::sync::Mutex<Option<std::sync::Arc<crate::faces::FaceModels>>> = std::sync::Mutex::new(None);
+
+/// The loaded face models, downloading and loading them the first time. Errors if they cannot be had right now.
+pub fn face_models(cache_dir: &Path) -> anyhow::Result<std::sync::Arc<crate::faces::FaceModels>> {
+    let mut slot = FACE_MODELS.lock().map_err(|_| anyhow::anyhow!("face model lock poisoned"))?;
+    if let Some(m) = slot.as_ref() { return Ok(m.clone()); }
+    let dir = crate::faces::model_dir(cache_dir);
+    crate::faces::ensure_models(&dir)?;
+    let models = std::sync::Arc::new(crate::faces::FaceModels::load(&dir)?);
+    *slot = Some(models.clone());
+    Ok(models)
+}
+
+/// False only for the filename-driven development stand-in, which has no models.
+pub fn needs_face_models() -> bool { !(cfg!(debug_assertions) && std::env::var_os("LUMEN_FAKE_ANALYZER").is_some()) }
+
+/// Finds and describes the faces in an upright image file.
+pub fn faces_in(cache_dir: &Path, image: &Path, crop_dir: &Path) -> anyhow::Result<Vec<FoundFace>> {
+    let models = face_models(cache_dir)?;
+    let img = image::open(image).with_context(|| format!("cannot read {}", image.display()))?.to_rgb8();
+    models.analyze(&img, crop_dir)
+}
+
 // ---------------------------------------------------------------- macOS: Apple Vision
 
 #[cfg(target_os = "macos")]
@@ -101,7 +118,7 @@ fn vision_helper(cache_dir: &Path) -> Option<PathBuf> {
     use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
     static BUILD: Mutex<()> = Mutex::new(());
     static GAVE_UP: AtomicBool = AtomicBool::new(false);
-    let bin = cache_dir.join("lumen-vision-v1");
+    let bin = cache_dir.join("lumen-vision-v2");
     if bin.is_file() { return Some(bin); }
     let _one_at_a_time = BUILD.lock().ok()?;
     if bin.is_file() { return Some(bin); }
@@ -110,9 +127,9 @@ fn vision_helper(cache_dir: &Path) -> Option<PathBuf> {
         let clt = crate::catalogue::run_tool(std::process::Command::new("/usr/bin/xcode-select").arg("-p"), 10).ok()?;
         if !clt.status.success() { return None; }
         std::fs::create_dir_all(cache_dir).ok()?;
-        let src = cache_dir.join("lumen-vision-v1.swift");
+        let src = cache_dir.join("lumen-vision-v2.swift");
         std::fs::write(&src, VISION_SOURCE).ok()?;
-        let tmp = cache_dir.join("lumen-vision-v1.tmp");
+        let tmp = cache_dir.join("lumen-vision-v2.tmp");
         let out = crate::catalogue::run_tool(std::process::Command::new("/usr/bin/swiftc").arg("-O").arg("-o").arg(&tmp).arg(&src), 480).ok()?;
         if !out.status.success() {
             crate::catalogue::log_thumbnail_problem(cache_dir, &format!("vision helper failed to build: {}", String::from_utf8_lossy(&out.stderr)));
@@ -126,11 +143,14 @@ fn vision_helper(cache_dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn vision_analyze(helper_dir: &Path, image: &Path, crop_dir: &Path) -> anyhow::Result<Analysis> {
+pub fn vision_analyze(helper_dir: &Path, image: &Path, work_dir: &Path) -> anyhow::Result<Analysis> {
     let helper = vision_helper(helper_dir).context("the Vision helper could not be built (are the Xcode Command Line Tools installed?)")?;
-    let out = crate::catalogue::run_tool(std::process::Command::new(&helper).arg(image).arg(crop_dir), 60)?;
+    std::fs::create_dir_all(work_dir)?;
+    let out = crate::catalogue::run_tool(std::process::Command::new(&helper).arg(image).arg(work_dir), 60)?;
     if !out.status.success() { anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
-    parse_helper_output(&out.stdout, crop_dir)
+    let (labels, work_image) = parse_helper_output(&out.stdout, work_dir)?;
+    let faces = match work_image { Some(p) => faces_in(helper_dir, &p, work_dir)?, None => Vec::new() };
+    Ok(Analysis { labels, faces })
 }
 
 // ---------------------------------------------------------------- development stand-in
@@ -170,9 +190,15 @@ pub fn system_analyzer(cache_dir: PathBuf) -> Option<Box<Analyzer>> {
     { return Some(Box::new(move |image, crops| vision_analyze(&cache_dir, image, crops))); }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = &cache_dir;
         #[cfg(debug_assertions)]
-        if std::env::var_os("LUMEN_FAKE_ANALYZER").is_some() { return Some(Box::new(fake_analyze)); }
+        {
+            if std::env::var_os("LUMEN_FAKE_ANALYZER").is_some() { return Some(Box::new(fake_analyze)); }
+            // Real faces without scene labels, for developing on systems that have no Vision.
+            if std::env::var_os("LUMEN_FACES_ONLY").is_some() {
+                let dir = cache_dir.clone();
+                return Some(Box::new(move |image, crops| Ok(Analysis { labels: Vec::new(), faces: faces_in(&dir, image, crops)? })));
+            }
+        }
         None
     }
 }
@@ -198,13 +224,11 @@ mod tests {
 
     #[test]
     fn helper_json_is_parsed() {
-        let dir = Path::new("/crops");
-        let blob = base64::engine::general_purpose::STANDARD.encode(vec_to_blob(&[0.6, 0.8]));
-        let json = format!(r#"{{"labels":[{{"name":"beach","confidence":0.93}}],"faces":[{{"x":0.1,"y":0.2,"w":0.3,"h":0.3,"quality":0.7,"embedding":"{blob}","crop":"face-0.jpg"}}]}}"#);
-        let a = parse_helper_output(json.as_bytes(), dir).unwrap();
-        assert_eq!(a.labels[0].name, "beach");
-        assert_eq!(a.faces[0].embedding, vec![0.6, 0.8]);
-        assert_eq!(a.faces[0].crop.as_deref(), Some(Path::new("/crops/face-0.jpg")));
+        let dir = Path::new("/work");
+        let json = br#"{"labels":[{"name":"beach","confidence":0.93}],"image":"work.jpg"}"#;
+        let (labels, image) = parse_helper_output(json, dir).unwrap();
+        assert_eq!(labels[0].name, "beach");
+        assert_eq!(image.as_deref(), Some(Path::new("/work/work.jpg")));
         assert!(parse_helper_output(b"nope", dir).is_err());
     }
 
@@ -220,7 +244,7 @@ mod tests {
     }
 
     /// Runs the real Apple Vision helper on sample photos downloaded by CI (LUMEN_SAMPLES=dir with
-    /// obama.jpg, obama2.jpg, biden.jpg, dog.jpg). Prints what it finds so FACE_MATCH_DISTANCE can be calibrated.
+    /// obama.jpg, obama2.jpg, biden.jpg, dog.jpg). Checks the Swift helper's labels and the whole Vision-to-faces path.
     #[cfg(target_os = "macos")]
     #[test]
     fn real_vision_on_sample_photos() {

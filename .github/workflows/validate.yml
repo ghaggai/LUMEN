@@ -27,8 +27,21 @@ jobs:
         run: npm install
       - name: Validate frontend
         run: npm run build
-      - name: Run Rust indexing tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Download sample portraits and the face model for the real-face tests
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/samples" "$RUNNER_TEMP/models"
+          B=https://raw.githubusercontent.com/ageitgey/face_recognition/master/examples
+          for f in obama.jpg obama2.jpg obama_small.jpg biden.jpg alex-lacamoire.png lin-manuel-miranda.png; do curl -fsSL "$B/$f" -o "$RUNNER_TEMP/samples/$f"; done
+          curl -fsSL https://raw.githubusercontent.com/pytorch/hub/master/images/dog.jpg -o "$RUNNER_TEMP/samples/dog.jpg"
+          curl -fsSL -o "$RUNNER_TEMP/buffalo_s.zip" https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip
+          unzip -oq "$RUNNER_TEMP/buffalo_s.zip" det_500m.onnx w600k_mbf.onnx -d "$RUNNER_TEMP/models"
+          ls -l "$RUNNER_TEMP/samples" "$RUNNER_TEMP/models"
+      - name: Run Rust indexing tests (includes the real face models)
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
+        env:
+          LUMEN_SAMPLES: ${{ runner.temp }}/samples
+          LUMEN_MODEL_DIR: ${{ runner.temp }}/models
       - name: Validate Rust backend
         run: cargo check --manifest-path src-tauri/Cargo.toml
 
@@ -48,19 +61,22 @@ jobs:
         run: npm ci
       - name: Validate frontend
         run: npm run build
-      - name: Download sample photos for the Vision check
+      - name: Download sample portraits and the face model for the real-face tests
         continue-on-error: true
         run: |
-          mkdir -p "$RUNNER_TEMP/samples"
+          mkdir -p "$RUNNER_TEMP/samples" "$RUNNER_TEMP/models"
           B=https://raw.githubusercontent.com/ageitgey/face_recognition/master/examples
-          for f in obama.jpg obama2.jpg biden.jpg; do curl -fsSL "$B/$f" -o "$RUNNER_TEMP/samples/$f"; done
+          for f in obama.jpg obama2.jpg obama_small.jpg biden.jpg alex-lacamoire.png lin-manuel-miranda.png; do curl -fsSL "$B/$f" -o "$RUNNER_TEMP/samples/$f"; done
           curl -fsSL https://raw.githubusercontent.com/pytorch/hub/master/images/dog.jpg -o "$RUNNER_TEMP/samples/dog.jpg"
-          ls -l "$RUNNER_TEMP/samples"
+          curl -fsSL -o "$RUNNER_TEMP/buffalo_s.zip" https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip
+          unzip -oq "$RUNNER_TEMP/buffalo_s.zip" det_500m.onnx w600k_mbf.onnx -d "$RUNNER_TEMP/models"
+          ls -l "$RUNNER_TEMP/samples" "$RUNNER_TEMP/models"
       - name: Run Rust tests (includes HEIC, video thumbnails and Apple Vision)
         run: cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
         env:
           LUMEN_KEEP_THUMBS: ${{ runner.temp }}
           LUMEN_SAMPLES: ${{ runner.temp }}/samples
+          LUMEN_MODEL_DIR: ${{ runner.temp }}/models
       - name: Keep the generated video thumbnail for inspection
         if: always()
         uses: actions/upload-artifact@v4
