@@ -2,6 +2,7 @@ mod catalogue;
 mod analysis;
 mod faces;
 mod places;
+mod tools;
 mod dates;
 mod intelligence;
 mod photo_meta;
@@ -215,6 +216,35 @@ fn clear_previews(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<u64, St
     Ok(removed)
 }
 
+macro_rules! batch_command {
+    ($name:ident, $method:ident) => {
+        #[tauri::command]
+        async fn $name(ids: Vec<String>, dest: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<tools::BatchResult, String> {
+            let db = Arc::clone(&state);
+            tauri::async_runtime::spawn_blocking(move || db.$method(&ids, std::path::Path::new(&dest))).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        }
+    };
+}
+batch_command!(export_assets, export_assets);
+
+#[tauri::command]
+async fn trash_assets(ids: Vec<String>, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<tools::BatchResult, String> {
+    let db = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || db.trash_assets(&ids)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_edit(asset_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<tools::Edit, String> { state.get_edit(&asset_id).map_err(|e| e.to_string()) }
+
+#[tauri::command]
+fn set_edit(asset_id: String, edit: tools::Edit, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> { state.set_edit(&asset_id, &edit).map_err(|e| e.to_string()) }
+
+#[tauri::command]
+async fn save_edited_copy(asset_id: String, dest: String, state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<String, String> {
+    let db = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || db.save_edited_copy(&asset_id, std::path::Path::new(&dest))).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn reanalyze_everything(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> { state.clear_analysis().map_err(|e| e.to_string()) }
 
@@ -242,7 +272,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally,
-            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, list_places, app_info, clear_previews, reanalyze_everything, reveal_data_folder, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
+            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, list_places, app_info, export_assets, trash_assets, get_edit, set_edit, save_edited_copy, clear_previews, reanalyze_everything, reveal_data_folder, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");

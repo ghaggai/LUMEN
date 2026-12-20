@@ -232,7 +232,7 @@ fn probe_ffprobe(path: &Path) -> Option<VideoInfo> {
 type WalkEntry = Result<PathBuf, (Option<PathBuf>, String)>;
 
 /// Formats the image crate cannot read, converted with the `sips` tool built into macOS.
-fn needs_system_decoder(path: &Path) -> bool {
+pub(crate) fn needs_system_decoder(path: &Path) -> bool {
     cfg!(target_os = "macos") && path.extension()
         .map(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "heic" | "heif"))
         .unwrap_or(false)
@@ -325,7 +325,7 @@ fn recompute_dates(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn decode_oriented(path: &Path) -> anyhow::Result<image::DynamicImage> {
+pub(crate) fn decode_oriented(path: &Path) -> anyhow::Result<image::DynamicImage> {
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder)?;
@@ -357,6 +357,7 @@ impl Db {
         conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_taken ON assets(taken_at)", [])?;
         crate::intelligence::init_schema(&conn)?;
         crate::places::init_schema(&conn)?;
+        crate::tools::init_schema(&conn)?;
         crate::places::resolve_missing(&conn)?;
         // Dates for files indexed before filename dates existed (or when the rules change).
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
