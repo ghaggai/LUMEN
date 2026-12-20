@@ -77,6 +77,13 @@ impl Db {
     }
 
     /// Newest photos first, so what you see on screen is understood before the archive.
+    /// Makes the background worker read every photo again (people keep their names; faces re-attach to them).
+    pub fn clear_analysis(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        conn.execute("DELETE FROM asset_analysis", [])?;
+        Ok(())
+    }
+
     pub fn next_unanalyzed(&self, limit: i64) -> anyhow::Result<Vec<Pending>> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let mut stmt = conn.prepare(&format!(
