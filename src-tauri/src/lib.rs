@@ -1,5 +1,7 @@
 mod catalogue;
+mod analysis;
 mod dates;
+mod intelligence;
 mod photo_meta;
 mod media;
 mod scanner;
@@ -98,7 +100,62 @@ db_command!(remove_from_album(album_id: String, ids: Vec<String>) -> (), |db: &c
 db_command!(asset_details(asset_id: String) -> catalogue::AssetDetails, |db: &catalogue::Db, i: String| db.asset_details(&i));
 db_command!(timeline_buckets(query: String, scope: String) -> Vec<catalogue::Bucket>, |db: &catalogue::Db, q: String, s: String| db.timeline_buckets(&q, &s));
 db_command!(on_this_day(month_day: String, year: i32) -> Vec<catalogue::MemoryGroup>, |db: &catalogue::Db, m: String, y: i32| db.on_this_day(&m, y));
+db_command!(list_people(include_hidden: bool) -> Vec<intelligence::Person>, |db: &catalogue::Db, h: bool| db.list_people(h));
+db_command!(rename_person(person_id: String, name: String) -> (), |db: &catalogue::Db, i: String, n: String| db.rename_person(&i, &n));
+db_command!(set_person_hidden(person_id: String, hidden: bool) -> (), |db: &catalogue::Db, i: String, h: bool| db.set_person_hidden(&i, h));
+db_command!(merge_people(target: String, sources: Vec<String>) -> (), |db: &catalogue::Db, t: String, s: Vec<String>| db.merge_people(&t, &s));
+db_command!(remove_from_person(person_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, p: String, ids: Vec<String>| db.remove_from_person(&p, &ids));
+db_command!(suggested_albums() -> Vec<intelligence::SmartAlbum>, |db: &catalogue::Db| db.suggested_albums());
+db_command!(create_album_from_scope(name: String, query: String, scope: String) -> String, |db: &catalogue::Db, n: String, q: String, s: String| db.create_album_from_scope(&n, &q, &s));
 db_command!(list_duplicates() -> Vec<catalogue::DuplicateGroup>, |db: &catalogue::Db| db.list_duplicates());
+
+/// Background understanding of photos (scene labels, faces). One photo at a time, newest first.
+pub struct AnalysisControl { paused: std::sync::atomic::AtomicBool, available: bool }
+
+#[derive(Serialize)]
+struct AnalysisStatus { available: bool, paused: bool, done: i64, total: i64 }
+
+fn start_analysis(app: tauri::AppHandle, db: Arc<catalogue::Db>) -> Arc<AnalysisControl> {
+    use std::sync::atomic::Ordering;
+    use tauri::Emitter;
+    let analyzer = analysis::system_analyzer(db.cache_dir.clone());
+    let control = Arc::new(AnalysisControl { paused: std::sync::atomic::AtomicBool::new(false), available: analyzer.is_some() });
+    let worker = Arc::clone(&control);
+    if let Some(analyzer) = analyzer {
+        std::thread::spawn(move || {
+            let mut since_grouping = 0usize;
+            loop {
+                if worker.paused.load(Ordering::Relaxed) { std::thread::sleep(std::time::Duration::from_secs(1)); continue; }
+                let batch = db.next_unanalyzed(12).unwrap_or_default();
+                if batch.is_empty() {
+                    if since_grouping > 0 { let _ = db.assign_faces(analysis::FACE_MATCH_DISTANCE); since_grouping = 0; let _ = app.emit("analysis-progress", ()); }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                }
+                for item in &batch {
+                    if worker.paused.load(Ordering::Relaxed) { break; }
+                    db.analyze_one(item, analyzer.as_ref());
+                    since_grouping += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                if since_grouping >= 150 { let _ = db.assign_faces(analysis::FACE_MATCH_DISTANCE); since_grouping = 0; }
+                let _ = app.emit("analysis-progress", ());
+            }
+        });
+    }
+    control
+}
+
+#[tauri::command]
+fn analysis_status(state: tauri::State<'_, Arc<catalogue::Db>>, control: tauri::State<'_, Arc<AnalysisControl>>) -> Result<AnalysisStatus, String> {
+    let p = state.analysis_progress().map_err(|e| e.to_string())?;
+    Ok(AnalysisStatus { available: control.available, paused: control.paused.load(std::sync::atomic::Ordering::Relaxed), done: p.done, total: p.total })
+}
+
+#[tauri::command]
+fn set_analysis_paused(paused: bool, control: tauri::State<'_, Arc<AnalysisControl>>) {
+    control.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[tauri::command]
 fn open_location(latitude: f64, longitude: f64) -> Result<(), String> {
@@ -129,12 +186,13 @@ pub fn run() {
             let db = Arc::new(db);
             app.manage(media::MediaServer::start(Arc::clone(&db))?);
             app.manage(watcher::LibraryWatcher::start(app.handle().clone(), Arc::clone(&db)));
+            app.manage(start_analysis(app.handle().clone(), Arc::clone(&db)));
             app.manage(db);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally,
-            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, timeline_buckets, on_this_day, reveal_asset, open_location
+            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");

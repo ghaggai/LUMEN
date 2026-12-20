@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Images, Clock3, Users, MapPin, Sparkles, Heart, FolderHeart, Copy, HardDrive, Settings, Search, Plus, LayoutGrid, List, ChevronDown, ImagePlus, ShieldCheck, RefreshCw, Film, ImageOff, Trash2, Play, X, ExternalLink, ChevronLeft, ChevronRight, Info, Check, FolderPlus, FolderOpen, CheckSquare, Pencil, ArrowLeft } from "lucide-react";
+import { Images, Clock3, Users, MapPin, Sparkles, Heart, FolderHeart, Copy, HardDrive, Settings, Search, Plus, LayoutGrid, List, ChevronDown, ImagePlus, ShieldCheck, RefreshCw, Film, ImageOff, Trash2, Play, X, ExternalLink, ChevronLeft, ChevronRight, Info, Check, FolderPlus, FolderOpen, CheckSquare, Pencil, ArrowLeft, Wand2, EyeOff, Merge, Pause, Play as PlayIcon } from "lucide-react";
 
 type Source = { id: string; name: string; source_type: string; root_path: string; status: string };
 type Stats = { assets: number; sources: number };
 type Asset = { id: string; filename: string; captured_at: string | null; width: number | null; height: number | null; thumbnail_path: string | null; duration_seconds: number | null; sort_date: string | null; date_source: string | null; media_type: string; favorite: boolean };
 type AssetFile = { url: string; media_type: string; mime_type: string };
 type Album = { id: string; name: string; count: number; cover: string | null };
-type Details = { id: string; filename: string; folder: string; source: string; path: string; media_type: string; file_size: number | null; width: number | null; height: number | null; duration_seconds: number | null; date: string | null; date_source: string | null; favorite: boolean; albums: string[]; camera: string | null; lens: string | null; exposure: string | null; latitude: number | null; longitude: number | null };
+type Details = { id: string; filename: string; folder: string; source: string; path: string; media_type: string; file_size: number | null; width: number | null; height: number | null; duration_seconds: number | null; date: string | null; date_source: string | null; favorite: boolean; albums: string[]; camera: string | null; lens: string | null; exposure: string | null; latitude: number | null; longitude: number | null; labels: string[]; people: { id: string; name: string | null }[] };
+type Person = { id: string; name: string | null; count: number; cover: string | null; hidden: boolean };
+type SmartAlbum = { key: string; title: string; subtitle: string; kind: string; count: number; cover: string | null };
+type AnalysisStatus = { available: boolean; paused: boolean; done: number; total: number };
 type Bucket = { month: string; count: number };
 type MemoryGroup = { year: number; total: number; items: Asset[] };
 type DupGroup = { sha256: string; items: Asset[] };
-type AlbumDialog = { kind: "create" } | { kind: "rename" | "delete"; album: Album };
+type AlbumDialog = { kind: "create" } | { kind: "rename" | "delete"; album: Album } | { kind: "save-smart"; title: string; scope: string } | { kind: "rename-person"; person: Person } | { kind: "merge-person"; person: Person };
 const formatBytes = (n: number | null) => n === null ? "—" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
 type AssetPage = { items: Asset[]; total: number };
 const PAGE_SIZE = 200;
@@ -88,9 +91,9 @@ function formatDuration(seconds: number | null): string {
   const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
 }
-function Viewer({ asset, position, total, onClose, onPrev, onNext, onFavorite, onAddToAlbum, refreshKey }: {
+function Viewer({ asset, position, total, onClose, onPrev, onNext, onFavorite, onAddToAlbum, onOpenPerson, refreshKey }: {
   asset: Asset; position: number; total: number; onClose: () => void; onPrev: (() => void) | null; onNext: (() => void) | null;
-  onFavorite: () => void; onAddToAlbum: () => void; refreshKey: number }) {
+  onFavorite: () => void; onAddToAlbum: () => void; onOpenPerson: (id: string) => void; refreshKey: number }) {
   const [file, setFile] = useState<AssetFile | null>(null);
   const [problem, setProblem] = useState("");
   const [showInfo, setShowInfo] = useState(false);
@@ -187,6 +190,8 @@ function Viewer({ asset, position, total, onClose, onPrev, onNext, onFavorite, o
         <dt>Source</dt><dd>{details.source}</dd>
         <dt>Folder</dt><dd>{details.folder || "(top level)"}</dd>
         <dt>Path</dt><dd className="path">{details.path}</dd>
+        {details.people.length > 0 && <><dt>People</dt><dd className="chips">{details.people.map(p => <button key={p.id} className="chip" onClick={() => onOpenPerson(p.id)}>{p.name ?? "Unnamed"}</button>)}</dd></>}
+        {details.labels.length > 0 && <><dt>Looks like</dt><dd className="chips">{details.labels.map(l => <span key={l} className="chip static">{l}</span>)}</dd></>}
         <dt>Albums</dt><dd>{details.albums.length ? details.albums.join(", ") : "None"}</dd>
       </dl> : <p className="muted small">Loading…</p>}
     </aside>}
@@ -229,12 +234,18 @@ export default function App() {
   const [dups, setDups] = useState<DupGroup[]>([]);
   const [infoKey, setInfoKey] = useState(0);
   const [buckets, setBuckets] = useState<Bucket[]>([]);
+  const [people, setPeople] = useState<Person[]>([]);
+  const [personId, setPersonId] = useState<string | null>(null);
+  const [showHiddenPeople, setShowHiddenPeople] = useState(false);
+  const [suggested, setSuggested] = useState<SmartAlbum[]>([]);
+  const [smart, setSmart] = useState<SmartAlbum | null>(null);
+  const [analysis, setAnalysis] = useState<AnalysisStatus | null>(null);
   const [memories, setMemories] = useState<MemoryGroup[]>([]);
   const [viewOverride, setViewOverride] = useState<Asset[] | null>(null);
   const [jump, setJump] = useState<string | null>(null);
   const [currentMonth, setCurrentMonth] = useState("");
   const lastPicked = useRef<string | null>(null);
-  const scope = active === "Favorites" ? "favorites" : active === "Albums" && albumId ? `album:${albumId}` : "all";
+  const scope = active === "Favorites" ? "favorites" : active === "Albums" && albumId ? `album:${albumId}` : active === "Albums" && smart ? smart.key : active === "People" && personId ? `person:${personId}` : "all";
   const scopeRef = useRef("all");
   const inDuplicates = active === "Duplicates";
   const viewList = useMemo(() => viewOverride ?? (inDuplicates ? dups.flatMap(g => g.items) : assets), [viewOverride, inDuplicates, dups, assets]);
@@ -242,6 +253,7 @@ export default function App() {
   const viewIndex = viewingId === null ? -1 : viewList.findIndex(a => a.id === viewingId);
   const viewing = viewIndex >= 0 ? viewList[viewIndex] : null;
   const currentAlbum = albums.find(a => a.id === albumId) ?? null;
+  const currentPerson = people.find(p => p.id === personId) ?? null;
   const searchInput = useRef<HTMLInputElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
   // Bumped on every reset, so responses for an older search or catalogue are dropped.
@@ -290,6 +302,18 @@ export default function App() {
   const refreshAlbums = useCallback(async () => { if (native) { try { setAlbums(await invoke<Album[]>("list_albums")); } catch (e) { setError(String(e)); } } }, [native]);
   const refreshDups = useCallback(async () => { if (native) { try { setDups(await invoke<DupGroup[]>("list_duplicates")); } catch (e) { setError(String(e)); } } }, [native]);
   useEffect(() => { if (active === "Albums" || pickerIds) void refreshAlbums(); }, [active, pickerIds, refreshAlbums]);
+  const refreshPeople = useCallback(async () => { if (native) { try { setPeople(await invoke<Person[]>("list_people", { includeHidden: showHiddenPeople })); } catch (e) { setError(String(e)); } } }, [native, showHiddenPeople]);
+  const refreshAnalysis = useCallback(async () => { if (native) { try { setAnalysis(await invoke<AnalysisStatus>("analysis_status")); } catch { /* older backend */ } } }, [native]);
+  useEffect(() => { if (active === "People") void refreshPeople(); }, [active, refreshPeople, analysis?.done]);
+  useEffect(() => { if (active === "Albums") void invoke<SmartAlbum[]>("suggested_albums").then(setSuggested, () => {}); }, [active, analysis?.done]);
+  useEffect(() => {
+    void refreshAnalysis();
+    if (!native) return;
+    let last = 0;
+    const stop = listen("analysis-progress", () => { const now = Date.now(); if (now - last > 2000) { last = now; void refreshAnalysis(); } });
+    const timer = setInterval(() => void refreshAnalysis(), 15000);
+    return () => { void stop.then(off => off()); clearInterval(timer); };
+  }, [native, refreshAnalysis]);
   useEffect(() => { if (active === "Duplicates") void refreshDups(); }, [active, refreshDups, stats.assets]);
 
   useEffect(() => {
@@ -346,7 +370,25 @@ export default function App() {
     return () => { window.removeEventListener("scroll", onScroll); cancelAnimationFrame(raf); };
   }, [assets.length, grain, active]);
 
-  function go(label: string) { setActive(label); setAlbumId(null); if (!scanning) setScanMessage(""); setError(""); }
+  async function renamePerson(person: Person, name: string) {
+    try { await invoke("rename_person", { personId: person.id, name }); setAlbumDialog(null); void refreshPeople(); setInfoKey(k => k + 1); } catch (e) { setError(String(e)); }
+  }
+  async function mergePerson(source: Person, target: Person) {
+    try { await invoke("merge_people", { target: target.id, sources: [source.id] }); setAlbumDialog(null); setPersonId(target.id); void refreshPeople(); await reload(); } catch (e) { setError(String(e)); }
+  }
+  async function hidePerson(person: Person, hidden: boolean) {
+    try { await invoke("set_person_hidden", { personId: person.id, hidden }); setPersonId(null); void refreshPeople(); } catch (e) { setError(String(e)); }
+  }
+  async function removeSelectionFromPerson() {
+    if (!personId || !selected.size) return;
+    try { await invoke("remove_from_person", { personId, ids: [...selected] }); setSelected(new Set()); setSelecting(false); await reload(); void refreshPeople(); } catch (e) { setError(String(e)); }
+  }
+  async function saveSmartAsAlbum(name: string, albumScope: string) {
+    try { await invoke("create_album_from_scope", { name, query: "", scope: albumScope }); setAlbumDialog(null); setScanMessage(`Saved the album “${name}”. Find it under Your albums.`); void refreshAlbums(); } catch (e) { setError(String(e)); }
+  }
+  function openPersonFromViewer(id: string) { setViewingId(null); setActive("People"); setAlbumId(null); setSmart(null); setPersonId(id); }
+
+  function go(label: string) { setActive(label); setAlbumId(null); setSmart(null); setPersonId(null); if (!scanning) setScanMessage(""); setError(""); }
 
   async function setFavorite(ids: string[], favorite: boolean) {
     try {
@@ -454,7 +496,7 @@ export default function App() {
   }, [native]);
   const filteredSources = useMemo(() => sources.filter(s => s.name.toLowerCase().includes(query.toLowerCase())), [sources, query]);
 
-  const timelineActive = active === "Library" || active === "Timeline" || active === "Favorites" || (active === "Albums" && albumId !== null);
+  const timelineActive = active === "Library" || active === "Timeline" || active === "Favorites" || (active === "Albums" && (albumId !== null || smart !== null)) || (active === "People" && personId !== null);
 
   const openMemory = (group: MemoryGroup, start = 0) => { setViewOverride(group.items); setViewingId(group.items[start]?.id ?? null); };
   const ago = (year: number) => { const n = new Date().getFullYear() - year; return n === 1 ? "1 year ago" : `${n} years ago`; };
@@ -468,12 +510,28 @@ export default function App() {
       <div className="photo-grid">{g.items.map((a, i) => <button className="photo-tile" key={a.id} onClick={() => openMemory(g, i)} title={a.filename}><Thumb asset={a}/></button>)}</div></section>)}
   </div> : <div className="library-empty"><Sparkles size={30}/><h2>No memories for today</h2><p>When photos from this date exist in earlier years, they show up here and at the top of your Library.</p></div>;
 
+  const analysisNote = analysis && !analysis.available ? "Finding people and what is in your photos needs the Mac app (it uses Apple’s on-device Vision)."
+    : analysis && analysis.done < analysis.total ? `Lumen is still looking at your photos (${analysis.done.toLocaleString()} of ${analysis.total.toLocaleString()}). This runs quietly in the background and everything stays on this Mac.` : "";
+  const peopleView = <div className="people">
+    <div className="albums-head"><h2>People</h2><label className="check-label"><input type="checkbox" checked={showHiddenPeople} onChange={e => setShowHiddenPeople(e.target.checked)}/> Show hidden</label></div>
+    {analysisNote && <p className="muted small">{analysisNote}</p>}
+    {people.length ? <div className="people-grid">{people.map(pr => <button key={pr.id} className={`person-card ${pr.hidden ? "is-hidden" : ""}`} onClick={() => setPersonId(pr.id)}>
+      <div className="person-face">{pr.cover ? <img src={convertFileSrc(pr.cover)} alt="" loading="lazy"/> : <Users size={28}/>}</div>
+      <b>{pr.name ?? "Add name"}</b><small>{pr.count.toLocaleString()} {pr.count === 1 ? "photo" : "photos"}</small></button>)}</div>
+      : <div className="library-empty"><Users size={30}/><h2>No people yet</h2><p>A person appears here once their face shows up in at least two photos. Name them, merge duplicates, and fix mistakes from here.</p></div>}
+  </div>;
+
   const albumsView = <div className="albums">
     <div className="albums-head"><h2>Your albums</h2><button className="primary-button" onClick={() => { setDialogName(""); setAlbumDialog({ kind: "create" }); }}><Plus size={16}/> New album</button></div>
     {albums.length ? <div className="album-grid">{albums.map(al => <button key={al.id} className="album-card" onClick={() => setAlbumId(al.id)}>
       {al.cover ? <img src={convertFileSrc(al.cover)} alt="" loading="lazy"/> : <div className="album-empty-cover"><FolderHeart size={28}/></div>}
       <b>{al.name}</b><small>{al.count.toLocaleString()} {al.count === 1 ? "item" : "items"}</small></button>)}</div>
       : <div className="library-empty"><FolderHeart size={30}/><h2>No albums yet</h2><p>Create an album, then add photos to it from the Library with Select, or from the viewer.</p></div>}
+    {suggested.length > 0 && <><div className="albums-head suggested-head"><h2><Wand2 size={15}/> Suggested for you</h2></div>
+      <p className="muted small">Lumen grouped these from what is in your photos and when they were taken. Open one to look, and save it if you like it.</p>
+      <div className="album-grid">{suggested.map(sg => <button key={sg.key} className="album-card" onClick={() => setSmart(sg)}>
+        {sg.cover ? <img src={convertFileSrc(sg.cover)} alt="" loading="lazy"/> : <div className="album-empty-cover"><Wand2 size={28}/></div>}
+        <b>{sg.title}</b><small>{sg.kind === "event" ? "Trip or event · " : ""}{sg.count.toLocaleString()} photos</small></button>)}</div></>}
   </div>;
 
   const duplicatesView = dups.length ? <div className="dups">
@@ -490,17 +548,19 @@ export default function App() {
       <div className="sidebar-label source-heading">SOURCES <button title="Add folder" onClick={addFolder}><Plus size={15}/></button></div>
       <div className="source-list">{sources.map(s => <button className="source-item" key={s.id} onClick={() => { setActive("Sources"); setQuery(""); }}><HardDrive size={15}/><span title={s.root_path}>{s.name}</span><i className={s.status === "online" ? "online" : ""}/></button>)}
       {!sources.length && <p className="muted small">No sources connected yet.</p>}</div>
-      <div className="sidebar-bottom"><div className="privacy"><ShieldCheck size={15}/><span>Your originals stay where they are.</span></div><button className={`nav-item ${active === "Settings" ? "selected" : ""}`} onClick={() => setActive("Settings")}><Settings size={17}/>Settings</button></div>
+      <div className="sidebar-bottom">{analysis?.available && analysis.done < analysis.total && <div className="analysis-pill" title="Lumen is finding people and what is in your photos, on this Mac only."><span>{analysis.paused ? "Paused" : "Understanding photos"} · {analysis.done.toLocaleString()}/{analysis.total.toLocaleString()}</span><button onClick={() => { void invoke("set_analysis_paused", { paused: !analysis.paused }).then(refreshAnalysis); }} aria-label={analysis.paused ? "Resume" : "Pause"}>{analysis.paused ? <PlayIcon size={12}/> : <Pause size={12}/>}</button><i style={{ width: `${Math.round(analysis.done * 100 / Math.max(1, analysis.total))}%` }}/></div>}<div className="privacy"><ShieldCheck size={15}/><span>Your originals stay where they are.</span></div><button className={`nav-item ${active === "Settings" ? "selected" : ""}`} onClick={() => setActive("Settings")}><Settings size={17}/>Settings</button></div>
     </aside>
     <main className="main">
-      <header className="topbar"><div className="breadcrumb">{active}<ChevronDown size={14}/></div><div className="top-actions"><div className="search"><Search size={16}/><input ref={searchInput} value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search name, date or camera — try “December 2022”"/><kbd>⌘ K</kbd></div><button className="icon-button" title="Rescan sources" disabled={scanning} onClick={() => void rescan(sources)}><RefreshCw size={16}/></button><button className="avatar">L</button></div></header>
+      <header className="topbar"><div className="breadcrumb">{active}<ChevronDown size={14}/></div><div className="top-actions"><div className="search"><Search size={16}/><input ref={searchInput} value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search — try “beach”, “December 2022” or a name"/><kbd>⌘ K</kbd></div><button className="icon-button" title="Rescan sources" disabled={scanning} onClick={() => void rescan(sources)}><RefreshCw size={16}/></button><button className="avatar">L</button></div></header>
       <section className="content">
-        <div className="page-heading"><div><div className="eyebrow">YOUR PHOTOGRAPHIC WORLD</div><h1>{active === "Albums" && currentAlbum ? currentAlbum.name : active}</h1><p className="subtitle">{scope === "all" ? `${stats.assets.toLocaleString()} photos and videos · ${stats.sources} connected sources` : `${total.toLocaleString()} ${total === 1 ? "photo or video" : "photos and videos"}`}</p></div><div className="heading-actions">{timelineActive && <><div className="segmented" role="group" aria-label="Group photos by">{GRAINS.map(g => <button key={g.id} className={grain === g.id ? "selected" : ""} aria-pressed={grain === g.id} onClick={() => changeGrain(g.id)}>{g.label}</button>)}</div><button className={`secondary-button ${view === "grid" ? "selected" : ""}`} title="Grid view" aria-pressed={view === "grid"} onClick={() => changeView("grid")}><LayoutGrid size={16}/></button><button className={`secondary-button ${view === "list" ? "selected" : ""}`} title="List view" aria-pressed={view === "list"} onClick={() => changeView("list")}><List size={16}/></button></>}{timelineActive && assets.length > 0 && <button className={`secondary-button has-label ${selecting ? "selected" : ""}`} onClick={() => { setSelecting(v => !v); setSelected(new Set()); }} title="Select photos" aria-pressed={selecting}><CheckSquare size={16}/> Select</button>}<button className="primary-button" onClick={addFolder}><Plus size={16}/> Add source</button></div></div>
-        {selecting && <div className="select-bar"><b>{selected.size.toLocaleString()} selected</b><span className="muted small">Click to select, Shift-click for a range</span><div className="spacer"/><button className="secondary-button has-label" disabled={!selected.size} onClick={() => void setFavorite([...selected], true)}><Heart size={15}/> Favorite</button><button className="secondary-button has-label" disabled={!selected.size} onClick={() => void setFavorite([...selected], false)}>Unfavorite</button><button className="secondary-button has-label" disabled={!selected.size} onClick={() => setPickerIds([...selected])}><FolderPlus size={15}/> Add to album</button>{albumId && <button className="secondary-button has-label" disabled={!selected.size} onClick={() => void removeSelectionFromAlbum()}>Remove from album</button>}<button className="secondary-text" onClick={() => { setSelecting(false); setSelected(new Set()); }}>Done</button></div>}
+        <div className="page-heading"><div><div className="eyebrow">YOUR PHOTOGRAPHIC WORLD</div><h1>{active === "Albums" && currentAlbum ? currentAlbum.name : active === "Albums" && smart ? smart.title : active === "People" && currentPerson ? (currentPerson.name ?? "Unnamed person") : active}</h1><p className="subtitle">{scope === "all" ? `${stats.assets.toLocaleString()} photos and videos · ${stats.sources} connected sources` : `${total.toLocaleString()} ${total === 1 ? "photo or video" : "photos and videos"}`}</p></div><div className="heading-actions">{timelineActive && <><div className="segmented" role="group" aria-label="Group photos by">{GRAINS.map(g => <button key={g.id} className={grain === g.id ? "selected" : ""} aria-pressed={grain === g.id} onClick={() => changeGrain(g.id)}>{g.label}</button>)}</div><button className={`secondary-button ${view === "grid" ? "selected" : ""}`} title="Grid view" aria-pressed={view === "grid"} onClick={() => changeView("grid")}><LayoutGrid size={16}/></button><button className={`secondary-button ${view === "list" ? "selected" : ""}`} title="List view" aria-pressed={view === "list"} onClick={() => changeView("list")}><List size={16}/></button></>}{timelineActive && assets.length > 0 && <button className={`secondary-button has-label ${selecting ? "selected" : ""}`} onClick={() => { setSelecting(v => !v); setSelected(new Set()); }} title="Select photos" aria-pressed={selecting}><CheckSquare size={16}/> Select</button>}<button className="primary-button" onClick={addFolder}><Plus size={16}/> Add source</button></div></div>
+        {selecting && <div className="select-bar"><b>{selected.size.toLocaleString()} selected</b><span className="muted small">Click to select, Shift-click for a range</span><div className="spacer"/><button className="secondary-button has-label" disabled={!selected.size} onClick={() => void setFavorite([...selected], true)}><Heart size={15}/> Favorite</button><button className="secondary-button has-label" disabled={!selected.size} onClick={() => void setFavorite([...selected], false)}>Unfavorite</button><button className="secondary-button has-label" disabled={!selected.size} onClick={() => setPickerIds([...selected])}><FolderPlus size={15}/> Add to album</button>{albumId && <button className="secondary-button has-label" disabled={!selected.size} onClick={() => void removeSelectionFromAlbum()}>Remove from album</button>}{personId && active === "People" && <button className="secondary-button has-label" disabled={!selected.size} onClick={() => void removeSelectionFromPerson()}>This isn’t them</button>}<button className="secondary-text" onClick={() => { setSelecting(false); setSelected(new Set()); }}>Done</button></div>}
+        {active === "Albums" && smart && <div className="album-bar"><button className="secondary-text" onClick={() => setSmart(null)}><ArrowLeft size={15}/> All albums</button><span className="muted small"><Wand2 size={13}/> Suggested album · {smart.subtitle}</span><div className="spacer"/><button className="primary-button" onClick={() => { setDialogName(smart.title); setAlbumDialog({ kind: "save-smart", title: smart.title, scope: smart.key }); }}><FolderPlus size={15}/> Save as album</button></div>}
+        {active === "People" && personId && <div className="album-bar"><button className="secondary-text" onClick={() => setPersonId(null)}><ArrowLeft size={15}/> All people</button><div className="spacer"/>{currentPerson && <><button className="secondary-button has-label" onClick={() => { setDialogName(currentPerson.name ?? ""); setAlbumDialog({ kind: "rename-person", person: currentPerson }); }}><Pencil size={14}/> {currentPerson.name ? "Rename" : "Add name"}</button><button className="secondary-button has-label" onClick={() => setAlbumDialog({ kind: "merge-person", person: currentPerson })}><Merge size={14}/> Merge with…</button><button className="secondary-button has-label" onClick={() => { setDialogName(currentPerson.name ?? ""); setAlbumDialog({ kind: "save-smart", title: currentPerson.name ?? "", scope: `person:${currentPerson.id}` }); }}><FolderPlus size={14}/> Save as album</button><button className="secondary-button has-label" onClick={() => void hidePerson(currentPerson, !currentPerson.hidden)}><EyeOff size={14}/> {currentPerson.hidden ? "Unhide" : "Hide"}</button></>}</div>}
         {active === "Albums" && currentAlbum && <div className="album-bar"><button className="secondary-text" onClick={() => setAlbumId(null)}><ArrowLeft size={15}/> All albums</button><div className="spacer"/><button className="secondary-button has-label" onClick={() => { setDialogName(currentAlbum.name); setAlbumDialog({ kind: "rename", album: currentAlbum }); }}><Pencil size={14}/> Rename</button><button className="secondary-button has-label" onClick={() => setAlbumDialog({ kind: "delete", album: currentAlbum })}><Trash2 size={14}/> Delete album</button></div>}
         {error && <div className="notice error">{error}</div>}
         {scanMessage && <div className="notice">{scanning ? "⏳ " : "✓ "}{scanMessage}</div>}
-        {active === "Sources" ? <div className="source-management"><h2>Connected sources</h2>{filteredSources.map(s=><div className="source-row" key={s.id}><HardDrive/><div><b>{s.name}</b><small>{s.root_path}</small></div><span>{s.status}</span><button className="secondary-button" disabled={scanning} onClick={() => void rescan([s])} title="Scan source"><RefreshCw size={15}/></button><button className="secondary-button" disabled={scanning} onClick={() => setRemoving(s)} title="Remove source"><Trash2 size={15}/></button></div>)}</div> : timelineActive ? (native && !loaded ? null : assets.length ? <>{memoriesStrip}{groupAssets(assets, grain).map(group => <section className="date-group" key={group.key} data-newest={group.items[0].sort_date?.slice(0, 7) ?? ""} data-oldest={group.key === "unknown" ? "" : group.items[group.items.length - 1].sort_date?.slice(0, 7) ?? ""}><h3 className="date-header">{group.label}</h3><div className={view === "grid" ? "photo-grid" : "photo-list"}>{group.items.map(a => <button className={`photo-tile ${selected.has(a.id) ? "picked" : ""}`} key={a.id} onClick={e => selecting ? pick(a, e.shiftKey) : setViewingId(a.id)} title={`${a.filename}${a.sort_date ? ` · ${a.sort_date.slice(0, 16)}${a.date_source === "filename" ? " (from filename)" : a.date_source === "modified" ? " (file date)" : ""}` : ""}`}><Thumb asset={a}/><span className={`tile-heart ${a.favorite ? "on" : ""}`} role="button" aria-label={a.favorite ? "Remove from favorites" : "Add to favorites"} onClick={e => { e.stopPropagation(); void setFavorite([a.id], !a.favorite); }}><Heart size={14} fill={a.favorite ? "currentColor" : "none"}/></span>{selecting && <i className={`tile-check ${selected.has(a.id) ? "on" : ""}`}>{selected.has(a.id) && <Check size={13}/>}</i>}{a.media_type === "video" && <em className="video-badge"><Play size={10} fill="currentColor"/>{formatDuration(a.duration_seconds)}</em>}<span>{a.filename}</span>{view === "list" && <time>{a.sort_date ?? ""}</time>}</button>)}</div></section>)}{assets.length < total && <div ref={sentinel} className="load-more"><button onClick={() => void loadMore()}>Load more ({assets.length.toLocaleString()} of {total.toLocaleString()})</button></div>}</> : scope !== "all" && !search ? <div className="library-empty">{active === "Favorites" ? <><Heart size={30}/><h2>No favorites yet</h2><p>Click the heart on any photo or video, or press L while viewing it.</p></> : <><FolderHeart size={30}/><h2>This album is empty</h2><p>In the Library, choose Select, pick some photos and use Add to album.</p></>}</div> : stats.assets ? <div className="library-empty"><Search size={30}/><h2>No matches for “{search}”</h2><p>Try a different filename.</p></div> : <div className="welcome"><div className="welcome-art"><div className="art-orb orb-one"/><div className="art-orb orb-two"/><div className="art-photo"><ImagePlus size={35}/><span>YOUR PHOTOS</span></div></div><h2>{scanning ? "Building your photo catalogue…" : "Your photos, finally together."}</h2><p>Connect your photo folders. Lumen scans nested folders, reads available metadata and generates previews while leaving original files where they are.</p><button className="primary-button large" onClick={addFolder} disabled={scanning}><Plus size={17}/> {scanning ? "Scanning…" : "Connect a photo folder"}</button><div className="welcome-foot"><ShieldCheck size={15}/> Read-only catalogue · Originals are never moved</div><div className="source-options"><div><HardDrive size={18}/><b>Mac folders</b><span>Recursive indexing available</span></div><div><Images size={18}/><b>Apple Photos</b><span>Native connector not yet implemented</span><em>Next milestone</em></div><div><FolderHeart size={18}/><b>External drives</b><span>Folder scanning when mounted</span><em>Next milestone</em></div></div></div>) : active === "Memories" ? memoriesView : active === "Albums" ? albumsView : inDuplicates ? duplicatesView : <div className="library-empty"><Sparkles size={30}/><h2>{active} is coming next</h2><p>The catalogue and indexing foundation is being built first.</p></div>}
+        {active === "Sources" ? <div className="source-management"><h2>Connected sources</h2>{filteredSources.map(s=><div className="source-row" key={s.id}><HardDrive/><div><b>{s.name}</b><small>{s.root_path}</small></div><span>{s.status}</span><button className="secondary-button" disabled={scanning} onClick={() => void rescan([s])} title="Scan source"><RefreshCw size={15}/></button><button className="secondary-button" disabled={scanning} onClick={() => setRemoving(s)} title="Remove source"><Trash2 size={15}/></button></div>)}</div> : timelineActive ? (native && !loaded ? null : assets.length ? <>{memoriesStrip}{groupAssets(assets, grain).map(group => <section className="date-group" key={group.key} data-newest={group.items[0].sort_date?.slice(0, 7) ?? ""} data-oldest={group.key === "unknown" ? "" : group.items[group.items.length - 1].sort_date?.slice(0, 7) ?? ""}><h3 className="date-header">{group.label}</h3><div className={view === "grid" ? "photo-grid" : "photo-list"}>{group.items.map(a => <button className={`photo-tile ${selected.has(a.id) ? "picked" : ""}`} key={a.id} onClick={e => selecting ? pick(a, e.shiftKey) : setViewingId(a.id)} title={`${a.filename}${a.sort_date ? ` · ${a.sort_date.slice(0, 16)}${a.date_source === "filename" ? " (from filename)" : a.date_source === "modified" ? " (file date)" : ""}` : ""}`}><Thumb asset={a}/><span className={`tile-heart ${a.favorite ? "on" : ""}`} role="button" aria-label={a.favorite ? "Remove from favorites" : "Add to favorites"} onClick={e => { e.stopPropagation(); void setFavorite([a.id], !a.favorite); }}><Heart size={14} fill={a.favorite ? "currentColor" : "none"}/></span>{selecting && <i className={`tile-check ${selected.has(a.id) ? "on" : ""}`}>{selected.has(a.id) && <Check size={13}/>}</i>}{a.media_type === "video" && <em className="video-badge"><Play size={10} fill="currentColor"/>{formatDuration(a.duration_seconds)}</em>}<span>{a.filename}</span>{view === "list" && <time>{a.sort_date ?? ""}</time>}</button>)}</div></section>)}{assets.length < total && <div ref={sentinel} className="load-more"><button onClick={() => void loadMore()}>Load more ({assets.length.toLocaleString()} of {total.toLocaleString()})</button></div>}</> : scope !== "all" && !search ? <div className="library-empty">{active === "Favorites" ? <><Heart size={30}/><h2>No favorites yet</h2><p>Click the heart on any photo or video, or press L while viewing it.</p></> : <><FolderHeart size={30}/><h2>This album is empty</h2><p>In the Library, choose Select, pick some photos and use Add to album.</p></>}</div> : stats.assets ? <div className="library-empty"><Search size={30}/><h2>No matches for “{search}”</h2><p>Try a different filename.</p></div> : <div className="welcome"><div className="welcome-art"><div className="art-orb orb-one"/><div className="art-orb orb-two"/><div className="art-photo"><ImagePlus size={35}/><span>YOUR PHOTOS</span></div></div><h2>{scanning ? "Building your photo catalogue…" : "Your photos, finally together."}</h2><p>Connect your photo folders. Lumen scans nested folders, reads available metadata and generates previews while leaving original files where they are.</p><button className="primary-button large" onClick={addFolder} disabled={scanning}><Plus size={17}/> {scanning ? "Scanning…" : "Connect a photo folder"}</button><div className="welcome-foot"><ShieldCheck size={15}/> Read-only catalogue · Originals are never moved</div><div className="source-options"><div><HardDrive size={18}/><b>Mac folders</b><span>Recursive indexing available</span></div><div><Images size={18}/><b>Apple Photos</b><span>Native connector not yet implemented</span><em>Next milestone</em></div><div><FolderHeart size={18}/><b>External drives</b><span>Folder scanning when mounted</span><em>Next milestone</em></div></div></div>) : active === "Memories" ? memoriesView : active === "People" ? peopleView : active === "Albums" ? albumsView : inDuplicates ? duplicatesView : <div className="library-empty"><Sparkles size={30}/><h2>{active} is coming next</h2><p>The catalogue and indexing foundation is being built first.</p></div>}
       </section>
     </main>
     {timelineActive && assets.length > 0 && buckets.length > 1 && <nav className="scrubber" aria-label="Jump to date">
@@ -511,7 +571,7 @@ export default function App() {
       })}
     </nav>}
     {viewing && <Viewer asset={viewing} position={viewIndex} total={viewTotal} onClose={() => setViewingId(null)} refreshKey={infoKey}
-      onFavorite={() => void setFavorite([viewing.id], !viewing.favorite)} onAddToAlbum={() => setPickerIds([viewing.id])}
+      onOpenPerson={openPersonFromViewer} onFavorite={() => void setFavorite([viewing.id], !viewing.favorite)} onAddToAlbum={() => setPickerIds([viewing.id])}
       onPrev={viewIndex > 0 ? () => setViewingId(viewList[viewIndex - 1].id) : null}
       onNext={viewIndex < viewList.length - 1 ? () => setViewingId(viewList[viewIndex + 1].id) : null}/>}
     {pickerIds && <div className="modal-backdrop" onClick={() => setPickerIds(null)}><div className="modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
@@ -523,9 +583,19 @@ export default function App() {
     {albumDialog && <div className="modal-backdrop" onClick={() => setAlbumDialog(null)}><div className="modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
       {albumDialog.kind === "delete" ? <><h2>Delete “{albumDialog.album.name}”?</h2><p>Only the album is removed. Its photos stay in your library and on disk.</p>
         <div className="modal-actions"><button className="secondary-text" autoFocus onClick={() => setAlbumDialog(null)}>Cancel</button><button className="danger-button" onClick={() => void deleteAlbum(albumDialog.album)}>Delete album</button></div></>
-      : <form onSubmit={e => { e.preventDefault(); if (!dialogName.trim()) return; if (albumDialog.kind === "create") void createAlbum(dialogName); else void renameAlbum(albumDialog.album, dialogName); }}>
-        <h2>{albumDialog.kind === "create" ? "New album" : "Rename album"}</h2><div className="inline-form"><input autoFocus value={dialogName} onChange={e => setDialogName(e.target.value)} placeholder="Album name"/></div>
-        <div className="modal-actions"><button type="button" className="secondary-text" onClick={() => setAlbumDialog(null)}>Cancel</button><button className="primary-button" disabled={!dialogName.trim()}>{albumDialog.kind === "create" ? "Create" : "Save"}</button></div></form>}
+      : albumDialog.kind === "merge-person" ? <><h2>Merge {albumDialog.person.name ?? "this person"} with…</h2><p className="muted small">Choose who they really are. All their photos move to that person.</p>
+        <div className="picker-list">{people.filter(o => o.id !== albumDialog.person.id).map(o => <button key={o.id} className="picker-item" onClick={() => void mergePerson(albumDialog.person, o)}>{o.cover ? <img className="mini-face" src={convertFileSrc(o.cover)} alt=""/> : <Users size={16}/>}<span>{o.name ?? "Unnamed"}</span><small>{o.count}</small></button>)}{people.length < 2 && <p className="muted small">There is nobody else to merge with yet.</p>}</div>
+        <div className="modal-actions"><button className="secondary-text" onClick={() => setAlbumDialog(null)}>Cancel</button></div></>
+      : <form onSubmit={e => {
+          e.preventDefault(); if (!dialogName.trim() && albumDialog.kind !== "rename-person") return;
+          const d = albumDialog;
+          if (d.kind === "create") void createAlbum(dialogName); else if (d.kind === "rename") void renameAlbum(d.album, dialogName);
+          else if (d.kind === "save-smart") void saveSmartAsAlbum(dialogName, d.scope); else if (d.kind === "rename-person") void renamePerson(d.person, dialogName);
+        }}>
+        <h2>{albumDialog.kind === "create" ? "New album" : albumDialog.kind === "rename" ? "Rename album" : albumDialog.kind === "save-smart" ? "Save as album" : "Who is this?"}</h2>
+        {albumDialog.kind === "save-smart" && <p className="muted small">Makes a regular album from these photos as they are now. You can add or remove photos afterwards.</p>}
+        <div className="inline-form"><input autoFocus value={dialogName} onChange={e => setDialogName(e.target.value)} placeholder={albumDialog.kind === "rename-person" ? "Name" : "Album name"}/></div>
+        <div className="modal-actions"><button type="button" className="secondary-text" onClick={() => setAlbumDialog(null)}>Cancel</button><button className="primary-button" disabled={albumDialog.kind !== "rename-person" && !dialogName.trim()}>{albumDialog.kind === "create" ? "Create" : "Save"}</button></div></form>}
     </div></div>}
     {removing && <div className="modal-backdrop" onClick={() => setRemoving(null)}><div className="modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}><h2>Remove “{removing.name}” from Lumen?</h2><p>Its photos will disappear from your library unless another source also contains them. No files in <code>{removing.root_path}</code> will be deleted or changed.</p><div className="modal-actions"><button className="secondary-text" autoFocus onClick={() => setRemoving(null)}>Cancel</button><button className="danger-button" onClick={() => void removeSource(removing)}>Remove source</button></div></div></div>}
   </div>;
