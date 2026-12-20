@@ -1,6 +1,7 @@
 mod catalogue;
 mod analysis;
 mod faces;
+mod places;
 mod dates;
 mod intelligence;
 mod photo_meta;
@@ -106,6 +107,7 @@ db_command!(rename_person(person_id: String, name: String) -> (), |db: &catalogu
 db_command!(set_person_hidden(person_id: String, hidden: bool) -> (), |db: &catalogue::Db, i: String, h: bool| db.set_person_hidden(&i, h));
 db_command!(merge_people(target: String, sources: Vec<String>) -> (), |db: &catalogue::Db, t: String, s: Vec<String>| db.merge_people(&t, &s));
 db_command!(remove_from_person(person_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, p: String, ids: Vec<String>| db.remove_from_person(&p, &ids));
+db_command!(list_places() -> places::PlacesOverview, |db: &catalogue::Db| db.list_places());
 db_command!(suggested_albums() -> Vec<intelligence::SmartAlbum>, |db: &catalogue::Db| db.suggested_albums());
 db_command!(create_album_from_scope(name: String, query: String, scope: String) -> String, |db: &catalogue::Db, n: String, q: String, s: String| db.create_album_from_scope(&n, &q, &s));
 db_command!(list_duplicates() -> Vec<catalogue::DuplicateGroup>, |db: &catalogue::Db| db.list_duplicates());
@@ -204,7 +206,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally,
-            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
+            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, list_places, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");

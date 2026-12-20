@@ -41,7 +41,7 @@ pub struct AssetDetails {
     pub duration_seconds: Option<f64>, pub date: Option<String>, pub date_source: Option<String>,
     pub favorite: bool, pub albums: Vec<String>,
     pub camera: Option<String>, pub lens: Option<String>, pub exposure: Option<String>,
-    pub latitude: Option<f64>, pub longitude: Option<f64>,
+    pub latitude: Option<f64>, pub longitude: Option<f64>, pub place: Option<String>,
     pub labels: Vec<String>, pub people: Vec<PersonRef>
 }
 #[derive(Serialize)]
@@ -356,6 +356,8 @@ impl Db {
         }
         conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_taken ON assets(taken_at)", [])?;
         crate::intelligence::init_schema(&conn)?;
+        crate::places::init_schema(&conn)?;
+        crate::places::resolve_missing(&conn)?;
         // Dates for files indexed before filename dates existed (or when the rules change).
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < crate::dates::DATE_LOGIC_VERSION {
@@ -821,7 +823,7 @@ impl Db {
                 Ok(AssetDetails { id: r.get(0)?, filename: r.get(1)?, folder, source: r.get(3)?,
                     path: Path::new(&root).join(&rel).to_string_lossy().to_string(), media_type: r.get(5)?, file_size: r.get(6)?,
                     width: r.get(7)?, height: r.get(8)?, duration_seconds: r.get(9)?, date: r.get(10)?, date_source: r.get(11)?,
-                    favorite: r.get(12)?, albums: vec![], camera: None, lens: None, exposure: None, latitude: None, longitude: None, labels: vec![], people: vec![] })
+                    favorite: r.get(12)?, albums: vec![], camera: None, lens: None, exposure: None, latitude: None, longitude: None, place: None, labels: vec![], people: vec![] })
             }).optional()?.ok_or_else(|| anyhow::anyhow!("This file is no longer in the library"))?;
         if let Some((make, model, lens, iso, aperture, shutter, focal, lat, lon)) = conn.query_row(
             "SELECT camera_make,camera_model,lens_model,iso,aperture,shutter_speed,focal_length,latitude,longitude FROM asset_metadata WHERE asset_id=?1", [id],
@@ -834,6 +836,8 @@ impl Db {
             let parts: Vec<String> = [focal.map(|f| format!("{f:.0} mm")), aperture.map(|a| format!("ƒ/{a:.1}")), shutter, iso.map(|i| format!("ISO {i}"))].into_iter().flatten().collect();
             if !parts.is_empty() { d.exposure = Some(parts.join("  ·  ")); }
             d.latitude = lat; d.longitude = lon;
+            d.place = conn.query_row("SELECT place_city, place_country FROM asset_metadata WHERE asset_id=?1", [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).ok()
+                .and_then(|(c, k)| match (c, k) { (Some(c), Some(k)) if !c.is_empty() => Some(format!("{c}, {k}")), _ => None });
         }
         let mut stmt = conn.prepare("SELECT al.name FROM album_assets x JOIN albums al ON al.id=x.album_id WHERE x.asset_id=?1 ORDER BY al.name COLLATE NOCASE")?;
         d.albums = stmt.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>,_>>()?;
@@ -900,12 +904,14 @@ fn store_photo_meta(conn: &Connection, id: &str, m: &crate::photo_meta::PhotoMet
            iso=excluded.iso,aperture=excluded.aperture,shutter_speed=excluded.shutter_speed,focal_length=excluded.focal_length,
            latitude=excluded.latitude,longitude=excluded.longitude",
         params![id, m.make, m.model, m.lens, m.iso, m.aperture, m.shutter, m.focal_length, m.latitude, m.longitude])?;
+    conn.execute("UPDATE asset_metadata SET place_city=NULL, place_country=NULL WHERE asset_id=?1", [id])?;
+    crate::places::resolve_missing(conn)?;
     Ok(())
 }
 
 /// Everything a search box entry or a view (favorites, an album, a person, a smart album) can ask of the library.
 pub(crate) struct Filter {
-    q: String, syn: String, y: String, mo: String, fav: i64, album: String, person: String, labels: String, range_start: String, range_end: String,
+    q: String, syn: String, y: String, mo: String, fav: i64, album: String, person: String, labels: String, range_start: String, range_end: String, place_city: String, place_country: String,
 }
 
 /// Plain-language words people use for what Vision calls things.
@@ -927,10 +933,12 @@ impl Filter {
         let terms = parse_search(query);
         let syn = synonym(&terms.text).to_string();
         let mut f = Filter { q: terms.text, syn, y: terms.year, mo: terms.month, fav: 0, album: String::new(), person: String::new(),
-                             labels: String::new(), range_start: String::new(), range_end: String::new() };
+                             labels: String::new(), range_start: String::new(), range_end: String::new(), place_city: String::new(), place_country: String::new() };
         if scope == "favorites" { f.fav = 1; }
         else if let Some(id) = scope.strip_prefix("album:") { f.album = id.to_string(); }
         else if let Some(id) = scope.strip_prefix("person:") { f.person = id.to_string(); }
+        else if let Some(p) = scope.strip_prefix("place:") { if let Some((c, k)) = p.split_once('|') { f.place_city = c.to_string(); f.place_country = k.to_string(); } }
+        else if let Some(k) = scope.strip_prefix("country:") { f.place_country = k.to_string(); }
         else if let Some(l) = scope.strip_prefix("labels:") { f.labels = l.to_string(); }
         else if let Some(r) = scope.strip_prefix("range:") { if let Some((a, b)) = r.split_once("..") { f.range_start = a.to_string(); f.range_end = b.to_string(); } }
         f
@@ -938,14 +946,14 @@ impl Filter {
 
     pub(crate) fn params(&self) -> Vec<(&'static str, &dyn rusqlite::ToSql)> {
         vec![(":q", &self.q), (":syn", &self.syn), (":y", &self.y), (":mo", &self.mo), (":fav", &self.fav), (":album", &self.album),
-             (":person", &self.person), (":labels", &self.labels), (":rs", &self.range_start), (":re", &self.range_end)]
+             (":person", &self.person), (":labels", &self.labels), (":rs", &self.range_start), (":re", &self.range_end), (":pcity", &self.place_city), (":pcountry", &self.place_country)]
     }
 
     pub(crate) fn sql() -> String {
         format!("copy_rank=1
         AND (:q='' OR instr(lumen_fold(v.filename), :q) > 0
              OR EXISTS(SELECT 1 FROM asset_metadata m WHERE m.asset_id=v.id
-                       AND instr(lumen_fold(COALESCE(m.camera_make,'')||' '||COALESCE(m.camera_model,'')||' '||COALESCE(m.lens_model,'')), :q) > 0)
+                       AND instr(lumen_fold(COALESCE(m.camera_make,'')||' '||COALESCE(m.camera_model,'')||' '||COALESCE(m.lens_model,'')||' '||COALESCE(m.place_city,'')||' '||COALESCE(m.place_country,'')), :q) > 0)
              OR EXISTS(SELECT 1 FROM asset_labels l WHERE l.asset_id=v.id AND l.confidence>=0.3
                        AND (instr(replace(l.label,'_',' '), :q) > 0 OR (:syn<>'' AND instr(replace(l.label,'_',' '), :syn) > 0)))
              OR EXISTS(SELECT 1 FROM faces fc JOIN people p ON p.id=fc.person_id
@@ -956,7 +964,8 @@ impl Filter {
         AND (:album='' OR EXISTS(SELECT 1 FROM album_assets x WHERE x.album_id=:album AND x.asset_id=v.id))
         AND (:person='' OR EXISTS(SELECT 1 FROM faces fc WHERE fc.asset_id=v.id AND fc.person_id=:person))
         AND (:labels='' OR EXISTS(SELECT 1 FROM asset_labels l WHERE l.asset_id=v.id AND l.confidence>=0.4 AND instr('|'||:labels||'|', '|'||l.label||'|') > 0))
-        AND (:rs='' OR substr({SORT_DATE},1,10) BETWEEN :rs AND :re)")
+        AND (:rs='' OR substr({SORT_DATE},1,10) BETWEEN :rs AND :re)
+        AND ((:pcity='' AND :pcountry='') OR EXISTS(SELECT 1 FROM asset_metadata m WHERE m.asset_id=v.id AND (:pcity='' OR m.place_city=:pcity) AND (:pcountry='' OR m.place_country=:pcountry)))")
     }
 }
 
@@ -1375,6 +1384,13 @@ mod tests {
         assert_eq!(d.exposure.as_deref(), Some("7 mm  ·  ƒ/1.8  ·  1/250 s  ·  ISO 200"));
         assert!((d.latitude.unwrap() + 1.2917).abs() < 1e-3 && (d.longitude.unwrap() - 36.8167).abs() < 1e-3);
         assert_eq!(a.sort_date.as_deref(), Some("2022-12-22 10:15:30"));
+        assert_eq!(d.place.as_deref(), Some("Nairobi, Kenya"));
+        let overview = db.list_places().unwrap();
+        assert_eq!((overview.places.len(), overview.places[0].city.as_str(), overview.countries[0].country.as_str(), overview.unplaced), (1, "Nairobi", "Kenya", 0));
+        for (q, scope) in [("", "place:Nairobi|Kenya"), ("", "country:Kenya"), ("nairobi", "all"), ("kenya", "all")] {
+            assert_eq!(db.list_assets(q, scope, 0, 10).unwrap().total, 1, "{q} {scope}");
+        }
+        assert_eq!(db.list_assets("", "place:Paris|France", 0, 10).unwrap().total, 0);
         // an older catalogue has no metadata rows; an unchanged-file rescan fills them in
         db.conn.lock().unwrap().execute("DELETE FROM asset_metadata", []).unwrap();
         assert!(db.asset_details(&a.id).unwrap().camera.is_none());
