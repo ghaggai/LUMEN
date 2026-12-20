@@ -1,5 +1,6 @@
 mod catalogue;
 mod analysis;
+mod faces;
 mod dates;
 mod intelligence;
 mod photo_meta;
@@ -124,6 +125,17 @@ fn start_analysis(app: tauri::AppHandle, db: Arc<catalogue::Db>) -> Arc<Analysis
     if let Some(analyzer) = analyzer {
         std::thread::spawn(move || {
             let mut since_grouping = 0usize;
+            // The face model is fetched the first time; without it nothing is analysed (and retried later).
+            loop {
+                if !analysis::needs_face_models() { break; }
+                match analysis::face_models(&db.cache_dir) {
+                    Ok(_) => break,
+                    Err(e) => {
+                        eprintln!("lumen: face model unavailable, will retry: {e:#}");
+                        std::thread::sleep(std::time::Duration::from_secs(300));
+                    }
+                }
+            }
             loop {
                 if worker.paused.load(Ordering::Relaxed) { std::thread::sleep(std::time::Duration::from_secs(1)); continue; }
                 let batch = db.next_unanalyzed(12).unwrap_or_default();
