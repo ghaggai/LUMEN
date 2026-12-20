@@ -24,6 +24,7 @@ rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 walkdir = "2"
 sha2 = "0.10"
 mime_guess = "2"
+trash = "5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff", "bmp", "gif"] }
 kamadak-exif = "0.6"
 anyhow = "1"
