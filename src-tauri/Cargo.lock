@@ -2109,6 +2109,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "image",
  "kamadak-exif",
  "mime_guess",

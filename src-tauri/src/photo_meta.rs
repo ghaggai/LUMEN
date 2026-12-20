@@ -54,7 +54,12 @@ fn shutter(seconds: f64) -> String {
 pub fn read(path: &Path) -> PhotoMeta {
     let mut meta = PhotoMeta::default();
     let Ok(file) = File::open(path) else { return meta };
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut BufReader::new(file)) else { return meta };
+    // Some cameras and editors write slightly broken EXIF; keep whatever could be read.
+    let exif = match exif::Reader::new().continue_on_error(true).read_from_container(&mut BufReader::new(file)) {
+        Ok(e) => e,
+        Err(exif::Error::PartialResult(partial)) => partial.into_inner().0,
+        Err(_) => return meta,
+    };
     if let Some(field) = exif.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY) {
         let value = field.display_value().to_string();
         if !value.is_empty() { meta.captured = Some(value); }

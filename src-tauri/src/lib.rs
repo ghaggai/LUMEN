@@ -1,6 +1,7 @@
 mod catalogue;
 mod analysis;
 mod faces;
+mod places;
 mod dates;
 mod intelligence;
 mod photo_meta;
@@ -106,6 +107,7 @@ db_command!(rename_person(person_id: String, name: String) -> (), |db: &catalogu
 db_command!(set_person_hidden(person_id: String, hidden: bool) -> (), |db: &catalogue::Db, i: String, h: bool| db.set_person_hidden(&i, h));
 db_command!(merge_people(target: String, sources: Vec<String>) -> (), |db: &catalogue::Db, t: String, s: Vec<String>| db.merge_people(&t, &s));
 db_command!(remove_from_person(person_id: String, ids: Vec<String>) -> (), |db: &catalogue::Db, p: String, ids: Vec<String>| db.remove_from_person(&p, &ids));
+db_command!(list_places() -> places::PlacesOverview, |db: &catalogue::Db| db.list_places());
 db_command!(suggested_albums() -> Vec<intelligence::SmartAlbum>, |db: &catalogue::Db| db.suggested_albums());
 db_command!(create_album_from_scope(name: String, query: String, scope: String) -> String, |db: &catalogue::Db, n: String, q: String, s: String| db.create_album_from_scope(&n, &q, &s));
 db_command!(list_duplicates() -> Vec<catalogue::DuplicateGroup>, |db: &catalogue::Db| db.list_duplicates());
@@ -187,6 +189,42 @@ fn reveal_asset(asset_id: String, state: tauri::State<'_, Arc<catalogue::Db>>) -
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+struct AppInfo { version: String, data_dir: String, preview_dir: String, preview_bytes: u64, preview_count: u64, face_model_ready: bool, face_model_dir: String, analysis_available: bool }
+
+#[tauri::command]
+fn app_info(app: tauri::AppHandle, state: tauri::State<'_, Arc<catalogue::Db>>, control: tauri::State<'_, Arc<AnalysisControl>>) -> Result<AppInfo, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let (mut bytes, mut count) = (0u64, 0u64);
+    if let Ok(entries) = std::fs::read_dir(&state.cache_dir) {
+        for e in entries.flatten() { if let Ok(m) = e.metadata() { if m.is_file() { bytes += m.len(); count += 1; } } }
+    }
+    let model_dir = faces::model_dir(&state.cache_dir);
+    Ok(AppInfo { version: app.package_info().version.to_string(), data_dir: data_dir.to_string_lossy().to_string(), preview_dir: state.cache_dir.to_string_lossy().to_string(),
+        preview_bytes: bytes, preview_count: count, face_model_ready: faces::models_present(&model_dir), face_model_dir: model_dir.to_string_lossy().to_string(), analysis_available: control.available })
+}
+
+/// Deletes the generated previews (never the photos); a rescan makes them again.
+#[tauri::command]
+fn clear_previews(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<u64, String> {
+    let mut removed = 0;
+    for e in std::fs::read_dir(&state.cache_dir).map_err(|e| e.to_string())?.flatten() {
+        let p = e.path();
+        if p.is_file() && p.extension().is_some_and(|x| x == "jpg") && std::fs::remove_file(&p).is_ok() { removed += 1; }
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+fn reanalyze_everything(state: tauri::State<'_, Arc<catalogue::Db>>) -> Result<(), String> { state.clear_analysis().map_err(|e| e.to_string()) }
+
+#[tauri::command]
+fn reveal_data_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let program = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
+    std::process::Command::new(program).arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -204,7 +242,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             choose_folder, list_sources, get_library_stats, add_folder_source, scan_source, list_assets, remove_source, asset_file, open_asset_externally,
-            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
+            set_favorite, list_albums, create_album, rename_album, delete_album, add_to_album, remove_from_album, asset_details, list_duplicates, list_people, rename_person, set_person_hidden, merge_people, remove_from_person, list_places, app_info, clear_previews, reanalyze_everything, reveal_data_folder, suggested_albums, create_album_from_scope, analysis_status, set_analysis_paused, timeline_buckets, on_this_day, reveal_asset, open_location
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumen");
