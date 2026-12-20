@@ -31,6 +31,7 @@ Implemented in the starter:
 - Search by name, date ("December 2022", "2024-06") or camera; a date scrubber on the right edge; "On this day" memories.
 - Camera, lens, exposure and GPS details (with a map link). Lumen rescans on launch and watches your folders, so new photos appear on their own.
 - Full-window viewer with previous/next, zoom and pan, a details panel, and "Show in Finder".
+- People: faces are detected and grouped on your Mac with Apple Vision (name, merge, hide, "This isn't them"). Search by content ("beach", "dog", "puppy") or by a person's name. "Suggested for you" builds albums from what is in your photos (Beaches, Dogs, ...) and from trips and events, and you can save any as a real album. Analysis runs in the background, newest first, and needs the Xcode Command Line Tools.
 - Tauri 2 desktop shell with React and TypeScript.
 - SQLite catalogue schema for sources, assets, metadata, thumbnails, albums, favourites, tags, people, face detections, edits, scan jobs, and scan errors.
 - Recursive folder indexing that does not follow symbolic links.
@@ -46,7 +47,7 @@ Not yet implemented or fully validated:
 - macOS security-scoped bookmarks and reliable removable-volume handling.
 - Background indexing, progress reporting, and cancellation.
 - Broad RAW support, video thumbnails and playback.
-- Face recognition, people grouping, places, memories, duplicate review, and editing.
+- Places (map view), editing tools, and sharing.
 - Full build and runtime validation on macOS.
 
 ## Stack
